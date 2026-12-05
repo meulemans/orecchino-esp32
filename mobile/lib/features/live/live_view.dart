@@ -28,6 +28,7 @@ import 'package:flutter/scheduler.dart';
 import '../../app/app_controller.dart';
 import '../../core/alerts/alert_policy.dart';
 import '../../core/geo.dart';
+import '../../core/location/location_service.dart' show LocationStatus;
 import '../../ui/ambient_clock.dart';
 import '../../ui/glass.dart';
 import '../../ui/living_background.dart';
@@ -309,7 +310,7 @@ class _LiveViewState extends State<LiveView> with SingleTickerProviderStateMixin
     final adsbWarning = app.settings.adsb && o != null ? app.adsbError : null;
     final notices = <(String, Color)>[
       if (app.isSimulated) ('SIMULATED detector and position', OrecchinoColors.caution),
-      if (!app.isSimulated && app.location.problem != null) (app.location.problem!, OrecchinoColors.caution),
+      if (!_map && !app.isSimulated && app.location.problem != null) (app.location.problem!, OrecchinoColors.caution),
       if (adsbWarning != null && !conflictWatch.contains(adsbWarning)) (adsbWarning, OrecchinoColors.caution),
     ];
     final drones = contacts.where((c) => c.isDrone).toList();
@@ -428,6 +429,9 @@ class _LiveViewState extends State<LiveView> with SingleTickerProviderStateMixin
                 : MapTiles.esriDarkGray,
             fallbackLat: app.isSimulated ? null : app.lastHome?.lat,
             fallbackLon: app.isSimulated ? null : app.lastHome?.lon,
+            locationProblem: app.isSimulated || app.location.status == LocationStatus.starting
+                ? null
+                : app.location.problem,
           )
         : Listener(
           onPointerDown: _pointerDown,

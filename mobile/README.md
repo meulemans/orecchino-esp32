@@ -372,10 +372,11 @@ polls every 30 seconds while **Live → Map** is visible in the foreground.
 The map can show low aircraft around the phone even without a drone.
 
 Live shows whether ADS-B is waiting for a position, a drone or the map,
-fetching traffic, or unable to reach the feed. Android asks for a first
-location fix and checks again on returning from Android Settings. In
-**Detectors → Settings**, use **Refresh ADS-B** when a drone is active and
-the phone has a location.
+fetching traffic, or unable to reach the feed. On Android and iOS the app
+rechecks location access and restarts location updates when it returns to
+the foreground. It requests a fresh fix when needed. The Live Map shows
+location problems alongside any map tile errors. In **Detectors → Settings**,
+use **Refresh ADS-B** when a drone is active and the phone has a location.
 
 adsb.lol allows 500 anonymous requests per day per public IP address. If
 the feed responds with `HTTP 429`, the app shows the quota message and the

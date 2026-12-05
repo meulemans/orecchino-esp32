@@ -10,8 +10,9 @@ import 'dart:math' as math;
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart' show TileProvider, TileCoordinates, TileLayer;
+import 'package:flutter_map/flutter_map.dart' show FlutterMap, TileProvider, TileCoordinates, TileLayer;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:orecchino_mobile/app/app_controller.dart';
 import 'package:orecchino_mobile/core/ble/ble_service.dart';
 import 'package:orecchino_mobile/core/location/location_service.dart';
@@ -221,30 +222,45 @@ void main() {
     });
 
     // The map shows its tiles, or says why it cannot.
-    Future<LiveMapState> pumpMap(WidgetTester tester,
-        {double? lat, double? lon, double? savedLat, double? savedLon}) async {
+    Future<LiveMapState> pumpMap(
+      WidgetTester tester, {
+      double? lat,
+      double? lon,
+      double? savedLat,
+      double? savedLon,
+      String? locationProblem,
+      ValueNotifier<PhoneLocation?>? position,
+    }) async {
       tester.view.physicalSize = const Size(390 * 3, 844 * 3);
       tester.view.devicePixelRatio = 3;
       addTearDown(tester.view.reset);
-      await tester.pumpWidget(MaterialApp(
-        theme: OrecchinoTheme.dark,
-        home: SizedBox(
-          width: 390,
-          height: 844,
-          child: LiveMap(
+      final history = ContactHistory();
+      Widget mapAt(double? latitude, double? longitude) => LiveMap(
             items: const [],
             bridges: const [],
-            history: ContactHistory(),
+            history: history,
             selectedId: null,
-            observerLat: lat,
-            observerLon: lon,
+            observerLat: latitude,
+            observerLon: longitude,
             headingDeg: null,
             rangeM: 3000,
             viewport: const Rect.fromLTWH(0, 200, 390, 400),
             onSelect: (_) {},
             fallbackLat: savedLat,
             fallbackLon: savedLon,
-          ),
+            locationProblem: locationProblem,
+          );
+      await tester.pumpWidget(MaterialApp(
+        theme: OrecchinoTheme.dark,
+        home: SizedBox(
+          width: 390,
+          height: 844,
+          child: position == null
+              ? mapAt(lat, lon)
+              : ValueListenableBuilder<PhoneLocation?>(
+                  valueListenable: position,
+                  builder: (_, fix, __) => mapAt(fix?.lat, fix?.lon),
+                ),
         ),
       ));
       for (var i = 0; i < 10; i++) {
@@ -275,8 +291,44 @@ void main() {
       final s = await pumpMap(tester);
       expect(s.offline, isTrue);
       expect(find.text('Map tiles unavailable: showing a plain grid'), findsOneWidget);
+      expect(find.text('Finding your position…'), findsOneWidget);
       expect(s.status, 'Map tiles unavailable: showing a plain grid');
       await tester.pump();
+    });
+
+    testWidgets('a location failure is still explained when tiles are unavailable', (tester) async {
+      const problem = 'Location services are off: no range or bearing';
+      final s = await pumpMap(tester, locationProblem: problem);
+      expect(s.offline, isTrue);
+      expect(find.text('Map tiles unavailable: showing a plain grid'), findsOneWidget);
+      expect(find.text(problem), findsOneWidget);
+      expect(find.text('Finding your position…'), findsNothing);
+    });
+
+    testWidgets('the map follows the first fix and preserves a user pan through later GPS loss', (tester) async {
+      MapTiles.providerOverride = _MemoryTiles.new;
+      addTearDown(() => MapTiles.providerOverride = null);
+      final position = ValueNotifier<PhoneLocation?>(null);
+      addTearDown(position.dispose);
+      await pumpMap(tester, position: position);
+      final controller = tester.widget<FlutterMap>(find.byType(FlutterMap)).mapController!;
+
+      position.value = const PhoneLocation(lat: 50.85, lon: 4.35, timeMs: 1);
+      await tester.pumpAndSettle();
+      final phone = controller.camera.latLngToScreenOffset(const LatLng(50.85, 4.35));
+      expect((phone - const Offset(195, 400)).distance, lessThan(2));
+      final beforePan = controller.camera.center;
+
+      await tester.dragFrom(const Offset(195, 400), const Offset(85, 0));
+      await tester.pumpAndSettle();
+      final panned = controller.camera.center;
+      expect(panned, isNot(beforePan));
+      position.value = null;
+      await tester.pumpAndSettle();
+      expect(controller.camera.center, panned);
+      position.value = const PhoneLocation(lat: 50.86, lon: 4.36, timeMs: 2);
+      await tester.pumpAndSettle();
+      expect(controller.camera.center, panned);
     });
   });
 }

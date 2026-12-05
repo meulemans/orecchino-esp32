@@ -43,8 +43,13 @@ class PhoneLocation {
 enum LocationStatus { starting, ok, denied, deniedForever, servicesOff, error }
 
 class LocationService extends ChangeNotifier {
-  static const _firstFixLimit = Duration(seconds: 10);
+  static const _fixLimit = Duration(seconds: 10);
+  static const _fixMaxAge = Duration(minutes: 1);
+  static const _clockTolerance = Duration(seconds: 5);
+  static const _recoveryDelay = Duration(seconds: 1);
+  static const _streamStoppedMessage = 'position updates stopped. Reopen the app to restart them.';
 
+  final int Function() _clock;
   PhoneLocation? _current;
   final ValueNotifier<double?> _heading = ValueNotifier<double?>(null);
   bool _started = false; // start() ran for real (the fakes in tests skip it)
@@ -53,10 +58,12 @@ class LocationService extends ChangeNotifier {
   Future<void>? _checking;
   int _availabilityRevision = 0;
   int _positionRevision = 0;
-  int? _firstFixRevision;
+  Future<void>? _positionCancellation;
+  Future<void>? _fixInFlight;
+  Timer? _streamRecovery;
+  bool _streamStopped = false;
   bool _forceLocationManager = false;
   LocationPrecision _precision = LocationPrecision.high;
-  LocationPrecision? _subscribed; // the precision of the running stream
   int _compassHz = 10;
   int _headingMs = 0;
   double? _rawHeading;
@@ -66,6 +73,10 @@ class LocationService extends ChangeNotifier {
   StreamSubscription<CompassEvent>? _compassSub;
   StreamSubscription<ServiceStatus>? _svcSub;
   bool _disposed = false;
+
+  LocationService({int Function()? clock}) : _clock = clock ?? _nowMs;
+
+  static int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
   PhoneLocation? get currentLocation => _current;
 
@@ -93,7 +104,7 @@ class LocationService extends ChangeNotifier {
     } else {
       _stopCompass();
     }
-    if (_allowed && precisionChanged) _updatePosition();
+    if (_allowed && precisionChanged) unawaited(_restartPosition());
   }
   LocationStatus get status => _status;
   String? get error => _error;
@@ -105,7 +116,7 @@ class LocationService extends ChangeNotifier {
         LocationStatus.denied => 'Location permission denied: no range or bearing',
         LocationStatus.deniedForever => 'Location permission denied in Settings: no range or bearing',
         LocationStatus.servicesOff => 'Location services are off: no range or bearing',
-        LocationStatus.error => 'No position: ${_error ?? 'unknown error'}',
+        LocationStatus.error => '${_current == null ? 'No position' : 'Location'}: ${_error ?? 'unknown error'}',
       };
 
   void _set(LocationStatus s, [String? err]) {
@@ -132,7 +143,7 @@ class LocationService extends ChangeNotifier {
     await resume();
   }
 
-  /// Recheck the Settings switches and retry a missing fix on foregrounding.
+  /// Recheck the Settings switches and renew the native stream on foregrounding.
   Future<void> resume() async {
     if (!_started || _disposed) return;
     await (_checking ??= _checkAvailability().whenComplete(() => _checking = null));
@@ -178,11 +189,8 @@ class LocationService extends ChangeNotifier {
         _block(LocationStatus.deniedForever);
         return;
       }
-      if (!_allowed) {
-        _allowed = true;
-        if (_current == null && _status != LocationStatus.starting) _set(LocationStatus.starting);
-      }
-      _updatePosition();
+      _allowed = true;
+      await _restartPosition(refresh: true);
     } catch (e) {
       if (valid()) _set(LocationStatus.error, e.toString());
     }
@@ -200,8 +208,8 @@ class LocationService extends ChangeNotifier {
         forceLocationManager: forceLocationManager,
       );
     }
-    if (!high && defaultTargetPlatform == TargetPlatform.iOS) {
-      return AppleSettings(accuracy: accuracy, distanceFilter: distance);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return AppleSettings(accuracy: accuracy, distanceFilter: distance, allowBackgroundLocationUpdates: false);
     }
     return LocationSettings(accuracy: accuracy, distanceFilter: distance);
   }
@@ -213,121 +221,163 @@ class LocationService extends ChangeNotifier {
     _set(status);
   }
 
-  void _stopPosition() {
+  Future<void>? _stopPosition() {
     _positionRevision++;
-    unawaited(_posSub?.cancel());
-    _posSub = null;
-    _subscribed = null;
-  }
-
-  void _updatePosition() {
-    _subscribe();
-    final revision = _positionRevision;
-    if (defaultTargetPlatform == TargetPlatform.android &&
-        _needsFirstFix(revision) && _firstFixRevision != revision) {
-      _firstFixRevision = revision;
-      if (_status != LocationStatus.starting) _set(LocationStatus.starting);
-      unawaited(_requestFirstFix(revision));
+    _streamRecovery?.cancel();
+    _streamRecovery = null;
+    _streamStopped = false;
+    if (_posSub != null) {
+      // The native plugins cache the Dart stream until cancellation. Starting
+      // the replacement first may reuse the inactive stream and its settings.
+      _positionCancellation = _posSub!.cancel().catchError((Object e) {
+        debugPrint('cancel location stream: $e');
+      });
+      _posSub = null;
     }
+    return _positionCancellation;
   }
 
-  /// (Re)start the position stream at the current precision; none when off.
-  void _subscribe({bool restart = false}) {
+  Future<void> _restartPosition({bool refresh = false, bool mayRecover = true, bool checkFix = true}) async {
     if (_disposed || !_allowed) return;
-    if (!restart && _subscribed == _precision && (_posSub != null || _precision == LocationPrecision.off)) return;
-    _stopPosition();
-    _subscribed = _precision;
-    if (_precision == LocationPrecision.off) return;
+    final cancellation = _stopPosition();
     final revision = _positionRevision;
+    if (cancellation != null) await cancellation;
+    if (!_positionActive(revision)) return;
+
+    final previous = _current;
+    if (previous != null && !_recent(previous.timeMs)) _current = null;
+    if (_current == null && (previous != null || _status != LocationStatus.starting)) {
+      _set(LocationStatus.starting);
+    }
+    if (!_positionActive(revision)) return;
+    final previousTime = _current?.timeMs;
+    var canRecover = mayRecover;
     try {
       _posSub = Geolocator.getPositionStream(
         locationSettings: settingsFor(_precision, forceLocationManager: _forceLocationManager),
       ).listen((position) {
-        if (_positionRevision == revision) _onPosition(position);
-      }, onError: (Object e) => _onStreamError(revision, e), onDone: () {
-        if (_positionRevision == revision) _posSub = null;
+        if (_positionActive(revision) && _onPosition(position, fromStream: true) && _positionActive(revision)) {
+          canRecover = true;
+          _streamRecovery?.cancel();
+          _streamRecovery = null;
+        }
+      }, onError: (Object e) => _onStreamError(revision, canRecover, e), onDone: () {
+        _onStreamError(revision, canRecover, StateError('position updates stopped'));
       });
     } catch (e) {
-      _onStreamError(revision, e);
+      _onStreamError(revision, mayRecover, e);
+    }
+    if (checkFix && (refresh || previousTime == null)) {
+      unawaited(_refreshPosition(revision, previousTime));
     }
   }
 
-  void _onStreamError(int revision, Object e) {
-    if (_positionRevision != revision) return;
+  void _onStreamError(int revision, bool mayRecover, Object e) {
+    if (!_positionActive(revision)) return;
     if (e is PermissionDeniedException) {
       _block(LocationStatus.denied);
-    } else if (defaultTargetPlatform == TargetPlatform.android && _needsFirstFix(revision)) {
-      // Android may report a provider error even while the system's Location
-      // switch is on. The first-fix request tries the other provider as well.
-      debugPrint('location stream: $e');
-    } else if (e is LocationServiceDisabledException) {
+      return;
+    }
+    if (e is LocationServiceDisabledException && defaultTargetPlatform != TargetPlatform.android) {
       _block(LocationStatus.servicesOff);
+      return;
+    }
+    debugPrint('location stream: $e');
+    if (mayRecover) {
+      _streamRecovery ??= Timer(_recoveryDelay, () {
+        if (_positionActive(revision)) unawaited(_restartPosition(refresh: true, mayRecover: false));
+      });
     } else {
-      _set(LocationStatus.error, e.toString());
+      _streamStopped = true;
+      if (_current != null) _set(LocationStatus.error, _streamStoppedMessage);
     }
   }
 
-  bool _needsFirstFix(int revision) => !_disposed && _allowed &&
-      _precision != LocationPrecision.off && _positionRevision == revision && _current == null;
+  bool _positionActive(int revision) => !_disposed && _allowed &&
+      _precision != LocationPrecision.off && _positionRevision == revision;
 
-  Future<void> _requestFirstFix(int revision) async {
+  Future<void> _refreshPosition(int revision, int? previousTime) async {
+    // On iOS there is one native one-shot callback. Keep a previous request
+    // from replacing the callback of a new one after a rapid policy change.
+    final pending = _fixInFlight;
+    if (pending != null) await pending;
+    if (!_positionActive(revision) || _current?.timeMs != previousTime) return;
+    await (_fixInFlight = _requestFix(revision, previousTime).whenComplete(() => _fixInFlight = null));
+  }
+
+  Future<void> _requestFix(int revision, int? previousTime) async {
+    final android = defaultTargetPlatform == TargetPlatform.android;
     var useLocationManager = _forceLocationManager;
     final accuracy = _precision == LocationPrecision.high ? LocationAccuracy.high : LocationAccuracy.medium;
-    try {
-      while (_needsFirstFix(revision)) {
-        try {
-          final position = await Geolocator.getCurrentPosition(
-            desiredAccuracy: accuracy,
-            forceAndroidLocationManager: useLocationManager,
-            timeLimit: _firstFixLimit,
-          ).timeout(_firstFixLimit);
-          if (!_needsFirstFix(revision)) return;
-          if (!_onPosition(position)) throw StateError('the provider returned invalid coordinates');
-          if (useLocationManager && !_forceLocationManager) {
-            // Keep using the provider that obtained a fix for subsequent updates.
-            _forceLocationManager = true;
-            _subscribe(restart: true);
-          }
-          return;
-        } on PermissionDeniedException {
-          if (_needsFirstFix(revision)) _block(LocationStatus.denied);
-          return;
-        } catch (e) {
-          if (!_needsFirstFix(revision)) return;
-          debugPrint('current position: $e');
-          if (useLocationManager) {
-            if (e is LocationServiceDisabledException) {
-              _block(LocationStatus.servicesOff);
-            } else {
-              _set(LocationStatus.error, 'the phone has not provided a location fix. '
-                  'Try outdoors or reopen the app after checking Location settings.');
-            }
-            return;
-          }
-          useLocationManager = true;
+    bool needsFix() => _positionActive(revision) && _current?.timeMs == previousTime;
+    while (needsFix()) {
+      try {
+        final settings = switch (defaultTargetPlatform) {
+          TargetPlatform.android =>
+            AndroidSettings(accuracy: accuracy, forceLocationManager: useLocationManager, timeLimit: _fixLimit),
+          TargetPlatform.iOS =>
+            AppleSettings(accuracy: accuracy, timeLimit: _fixLimit, allowBackgroundLocationUpdates: false),
+          _ => LocationSettings(accuracy: accuracy, timeLimit: _fixLimit),
+        };
+        final position = await Geolocator.getCurrentPosition(locationSettings: settings).timeout(_fixLimit);
+        if (!needsFix()) return;
+        if (!_onPosition(position)) throw StateError('the provider returned an old or invalid fix');
+        if (android && _positionActive(revision)) {
+          // A valid one-shot with no newer stream fix may mean the first
+          // listener attached before the Android location service was bound.
+          _forceLocationManager = useLocationManager;
+          unawaited(_restartPosition(checkFix: false, mayRecover: false));
         }
+        return;
+      } on PermissionDeniedException {
+        if (needsFix()) _block(LocationStatus.denied);
+        return;
+      } catch (e) {
+        if (!needsFix()) return;
+        debugPrint('current position: $e');
+        if (android && !useLocationManager) {
+          useLocationManager = true;
+          continue;
+        }
+        if (e is LocationServiceDisabledException) {
+          _block(LocationStatus.servicesOff);
+        } else if (_current == null || !_recent(_current!.timeMs)) {
+          _current = null;
+          _set(LocationStatus.error, 'the phone has not provided a location fix. '
+              'Try outdoors or reopen the app after checking Location settings.');
+        }
+        return;
       }
-    } finally {
-      if (_firstFixRevision == revision) _firstFixRevision = null;
     }
   }
 
-  bool _onPosition(Position pos) {
+  bool _recent(int timeMs) {
+    final age = _clock() - timeMs;
+    return age <= _fixMaxAge.inMilliseconds && age >= -_clockTolerance.inMilliseconds;
+  }
+
+  bool _onPosition(Position pos, {bool fromStream = false}) {
     final timeMs = pos.timestamp.millisecondsSinceEpoch;
     final previous = _current;
     if (!pos.latitude.isFinite || pos.latitude.abs() > 90 ||
         !pos.longitude.isFinite || pos.longitude.abs() > 180 ||
-        (previous != null && timeMs < previous.timeMs)) {
+        !_recent(timeMs) || (previous != null && timeMs <= previous.timeMs &&
+            previous.timeMs <= _clock() + _clockTolerance.inMilliseconds)) {
       return false;
     }
     _current = PhoneLocation(
       lat: pos.latitude,
       lon: pos.longitude,
-      altitudeM: pos.altitudeAccuracy > 0 ? pos.altitude : null,
-      accuracyM: pos.accuracy,
+      altitudeM: pos.altitudeAccuracy > 0 && pos.altitude.isFinite ? pos.altitude : null,
+      accuracyM: pos.accuracy.isFinite && pos.accuracy >= 0 ? pos.accuracy : null,
       timeMs: timeMs,
     );
-    _set(LocationStatus.ok);
+    if (fromStream) _streamStopped = false;
+    if (_streamStopped) {
+      _set(LocationStatus.error, _streamStoppedMessage);
+    } else {
+      _set(LocationStatus.ok);
+    }
     return true;
   }
 

@@ -153,12 +153,14 @@ class LiveMap extends StatefulWidget {
 
   /// The last position this phone saved, for a centre before a fix.
   final double? fallbackLat, fallbackLon;
+  final String? locationProblem;
 
   const LiveMap({
     this.source = MapTiles.esriDarkGray,
     this.droneguide,
     this.fallbackLat,
     this.fallbackLon,
+    this.locationProblem,
     super.key,
     required this.items,
     required this.bridges,
@@ -193,7 +195,7 @@ class LiveMapState extends State<LiveMap> {
 
   /// Tiles have drawn (for the tests and the status words).
   bool get tilesShown => _lastOkMs > 0 && !offline;
-  bool _hadYou = false;
+  bool _hadYou = false; // Retain the first-fix state through temporary GPS loss.
 
   LatLng? get _you => widget.observerLat == null || widget.observerLon == null
       ? null
@@ -218,16 +220,16 @@ class LiveMapState extends State<LiveMap> {
 
   double _zoomFor(LatLng c) => _nowhere ? 3.5 : zoomForRange(widget.rangeM, c.latitude, widget.viewport.size);
 
-  /// What the map says about itself, or null when all is well.
-  String? get status {
-    if (offline) return 'Map tiles unavailable: showing a plain grid';
-    if (_you == null) {
-      if (_saved != null) return 'Finding your position… (centred on your last one)';
-      if (_firstDrone != null) return 'Finding your position… (centred on a drone)';
-      return 'Finding your position…';
-    }
-    return null;
+  String? get _locationNotice {
+    if (widget.locationProblem case final problem?) return problem;
+    if (_you != null) return null;
+    if (_saved != null) return 'Finding your position… (centred on your last one)';
+    if (_firstDrone != null) return 'Finding your position… (centred on a drone)';
+    return 'Finding your position…';
   }
+
+  /// The first map notice, or null when both the tiles and location are fine.
+  String? get status => offline ? 'Map tiles unavailable: showing a plain grid' : _locationNotice;
 
   Offset get _offset => widget.viewport.center - _size.center(Offset.zero);
 
@@ -236,15 +238,16 @@ class LiveMapState extends State<LiveMap> {
     super.didUpdateWidget(oldWidget);
     final old = oldWidget;
     if (!_ready) return;
+    final you = _you;
     if (old.rangeM != widget.rangeM || (_follow && old.viewport != widget.viewport)) {
       _followMe();
-    } else if (_you != null && !_hadYou) {
+    } else if (you != null && !_hadYou) {
       // The first fix: go there at the range's zoom.
       _followMe();
-    } else if (_follow && (old.observerLat != widget.observerLat || old.observerLon != widget.observerLon)) {
-      _map.move(_home, _map.camera.zoom, offset: _offset);
+    } else if (_follow && you != null && (old.observerLat != widget.observerLat || old.observerLon != widget.observerLon)) {
+      _map.move(you, _map.camera.zoom, offset: _offset);
     }
-    if (_you != null) _hadYou = true;
+    if (you != null) _hadYou = true;
   }
 
   @override
@@ -376,7 +379,11 @@ class LiveMapState extends State<LiveMap> {
     final src = widget.source;
     final service = widget.droneguide;
     final zones = _droneguidePolygons();
-    final status = this.status;
+    final additionalLocationNotice = offline ? _locationNotice : null;
+    final notices = [
+      if (status case final first?) first,
+      if (additionalLocationNotice != null) additionalLocationNotice,
+    ];
     return LayoutBuilder(builder: (context, box) {
       _size = box.biggest;
       final v = widget.viewport;
@@ -463,23 +470,29 @@ class LiveMapState extends State<LiveMap> {
             ],
           ),
         ),
-        // What the map says about itself: tiles unavailable (the marks stay
-        // on the grid), or still finding your position.
-        if (status != null)
+        // Keep the location and basemap statuses visible independently.
+        if (notices.isNotEmpty)
           Positioned(
             left: v.left + 12,
             right: _size.width - v.right + 12,
             top: v.top + 8,
-            child: Center(
-              child: Semantics(
-                liveRegion: true,
-                child: Glass(
-                  borderRadius: BorderRadius.circular(OrecchinoTheme.pill),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  child: Text(status,
-                      style: OrecchinoType.caption.copyWith(color: OrecchinoColors.caution, fontWeight: FontWeight.w600)),
-                ),
-              ),
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final notice in notices)
+                  Semantics(
+                    liveRegion: true,
+                    child: Glass(
+                      borderRadius: BorderRadius.circular(OrecchinoTheme.pill),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: Text(notice,
+                          style: OrecchinoType.caption
+                              .copyWith(color: OrecchinoColors.caution, fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+              ],
             ),
           ),
         // Follow me and fit all, bottom right of the free area, above the
