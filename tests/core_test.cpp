@@ -467,9 +467,11 @@ static void test_rx(void) {
   CHECK(count_in(Serial.out, "\"type\":\"boot\"") == 1 && count_in(Serial.out, "\"caps\":[\"log\",\"log_since\",\"tfr\"") == 1,
         "rx: the boot line carries the capabilities");
   Serial.out.clear();
-  for (int i = 0; i < 5; i++) emit_heartbeat();
+  for (int i = 0; i < 5; i++) emit_heartbeat(i == 2);
   CHECK(count_in(Serial.out, "\"type\":\"hb\"") == 5 && count_in(Serial.out, "\"caps\":") == 1,
         "rx: one heartbeat in five carries the capabilities");
+  CHECK(count_in(Serial.out, "\"rid_paused\":true") == 1 && count_in(Serial.out, "\"rid_paused\":false") == 4,
+        "rx: every heartbeat reports whether Remote ID reception is paused");
   uint8_t pack[240];
   int n = build_signed(pack, false);
   memset(g_tracks, 0, sizeof g_tracks); Serial.out.clear();
@@ -1041,7 +1043,7 @@ static void test_usb_backpressure(void) {
   host_link_test_stall_usb(false);
   Serial.out.clear();
   host_printf("{\"type\":\"rid\",\"i\":99}\n");
-  emit_heartbeat();
+  emit_heartbeat(false);
   char want[32]; snprintf(want, sizeof want, "\"usb_drop\":%lu", (unsigned long)host_usb_drops());
   CHECK(count_in(Serial.out, "\"type\":\"rid\"") == 1 && json_has(want), "usb: lines flow again once the host reads, the heartbeat reports usb_drop");
   // The ring refuses one line of a log reply: log_done says so and does not move the cursor.

@@ -19,18 +19,39 @@ import Observation
 
 /// One HTTP GET. The app uses URLSessionAdsbFetcher; the tests a fake.
 public protocol AdsbFetching: Sendable {
-    func data(from url: URL) async throws -> Data
+    func download(from url: URL) async throws -> AdsbDownload
+}
+
+public struct AdsbDownload: Sendable {
+    let data: Data
+    let httpAge: String?
+
+    public init(data: Data, httpAge: String? = nil) {
+        self.data = data
+        self.httpAge = httpAge
+    }
 }
 
 public enum AdsbError: Error, Equatable, LocalizedError {
     case http(Int)
     case rateLimited(retryAfter: String?)
     case badAnswer
+    case staleAnswer
     public var errorDescription: String? {
         switch self {
         case .http(let c): return "HTTP \(c)"
         case .rateLimited: return "ADS-B request limit (HTTP 429)"
-        case .badAnswer:   return "unreadable answer"
+        case .badAnswer:   return "unexpected ADS-B reply"
+        case .staleAnswer: return "outdated ADS-B reply or source clock mismatch"
+        }
+    }
+
+    var code: String {
+        switch self {
+        case .http(429), .rateLimited: return "rate_limit"
+        case .http: return "http"
+        case .badAnswer: return "unexpected_reply"
+        case .staleAnswer: return "stale_reply"
         }
     }
 
@@ -81,18 +102,20 @@ public struct URLSessionAdsbFetcher: AdsbFetching {
         session = URLSession(configuration: cfg)
     }
 
-    public func data(from url: URL) async throws -> Data {
+    public func download(from url: URL) async throws -> AdsbDownload {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (d, resp) = try await session.data(for: req)
-        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+        guard let h = resp as? HTTPURLResponse else { throw AdsbError.badAnswer }
+        if h.statusCode != 200 {
             if h.statusCode == 429 {
                 throw AdsbError.rateLimited(retryAfter: h.value(forHTTPHeaderField: "Retry-After"))
             }
             throw AdsbError.http(h.statusCode)
         }
-        return d
+        return AdsbDownload(data: d, httpAge: h.value(forHTTPHeaderField: "Age"))
     }
 }
 
@@ -127,20 +150,62 @@ public enum AdsbLol {
         return URL(string: s)
     }
 
-    /// Every usable aircraft in an answer, stamped against `receivedMs` (the
-    /// local receive time, never the server's clock): seenMs = receivedMs -
-    /// seen_pos. Each entry is mapped onto the `traffic` wire object and read
-    /// by TrafficWire.aircraft, so the Mac accepts exactly what a receiver
-    /// would (no position, no hex, or a position older than 60 s: dropped).
     public static func parse(_ data: Data, receivedMs: Int64) throws -> [TrafficAircraft] {
-        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        let (list, _) = try envelope(data)
+        return positions(list, asOfMs: receivedMs)
+    }
+
+    fileprivate static func snapshot(_ download: AdsbDownload, receivedMs: Int64) throws -> AdsbSnapshot {
+        let (list, timestamp) = try envelope(download.data)
+        let maximumAgeMs = Int64(TrafficRules.staleS * 1000)
+        var ageMs: Int64 = 0
+        if let text = download.httpAge?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let seconds = UInt64(text) {
+            guard seconds <= UInt64(TrafficRules.staleS) else { throw AdsbError.staleAnswer }
+            ageMs = Int64(seconds) * 1000
+        }
+        if var stamp = timestamp {
+            // readsb variants use seconds or milliseconds since the epoch.
+            if stamp >= 1e9 && stamp < 1e10 { stamp *= 1000 }
+            if stamp >= 1e12 && stamp < 1e13 {
+                let delta = receivedMs - Int64(stamp)
+                guard abs(delta) <= maximumAgeMs else { throw AdsbError.staleAnswer }
+                ageMs = max(ageMs, delta)
+            }
+        }
+        let asOfMs = receivedMs - ageMs
+        let current = positions(list, asOfMs: asOfMs).filter { $0.ageS(nowMs: receivedMs) <= TrafficRules.presentS }
+        return AdsbSnapshot(aircraft: current, asOfMs: asOfMs, reported: list.count)
+    }
+
+    private static func envelope(_ data: Data) throws -> ([Any], Double?) {
+        guard data.count <= 4 * 1024 * 1024,
+              let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw AdsbError.badAnswer
         }
-        guard let list = o["ac"] as? [Any] else {
-            // readsb answers {"ac":[]} or omits "ac" when nothing is in range.
-            if o["now"] != nil || o["total"] != nil { return [] }
+
+        func number(_ value: Any?) throws -> Double? {
+            guard let value, !(value is NSNull) else { return nil }
+            guard let value = value as? NSNumber, !TrafficWire.isBool(value),
+                  value.doubleValue.isFinite, value.doubleValue >= 0 else { throw AdsbError.badAnswer }
+            return value.doubleValue
+        }
+        let total = try number(o["total"])
+        let timestamp = try number(o["now"])
+        if let list = o["ac"] as? [Any], total == nil || total == Double(list.count) {
+            return (list, timestamp)
+        }
+        // readsb can omit the list or put null in it for an empty answer.
+        guard o["ac"] == nil || o["ac"] is NSNull,
+              total == 0 || (total == nil && timestamp != nil) else {
             throw AdsbError.badAnswer
         }
+        return ([], timestamp)
+    }
+
+    /// Validate each row against the receiver format, including its position
+    /// age relative to the effective time of the source reply.
+    private static func positions(_ list: [Any], asOfMs: Int64) -> [TrafficAircraft] {
         var out: [TrafficAircraft] = []
         for item in list {
             guard let raw = item as? [String: Any] else { continue }
@@ -151,7 +216,7 @@ public enum AdsbLol {
             w["ty"] = a["t"]
             w["lat"] = a["lat"]
             w["lon"] = a["lon"]
-            if let g = a["alt_geom"] as? NSNumber { w["altg_m"] = g.doubleValue * TrafficRules.ftToM }
+            if let g = a["alt_geom"] as? NSNumber, !TrafficWire.isBool(g) { w["altg_m"] = g.doubleValue * TrafficRules.ftToM }
             // "ground" (or anything not a number) is no pressure altitude.
             if let b = a["alt_baro"] as? NSNumber, !TrafficWire.isBool(b) { w["altb_ft"] = b }
             if (a["alt_baro"] as? String) == "ground" { w["gnd"] = 1 }   // taxiing / parked
@@ -161,10 +226,16 @@ public enum AdsbLol {
             w["sq"] = a["squawk"]
             w["em"] = a["emergency"]
             w["age_s"] = a["seen_pos"] ?? a["seen"]
-            if let ac = TrafficWire.aircraft(from: w, nowMs: receivedMs) { out.append(ac) }
+            if let ac = TrafficWire.aircraft(from: w, nowMs: asOfMs) { out.append(ac) }
         }
         return out
     }
+}
+
+private struct AdsbSnapshot {
+    let aircraft: [TrafficAircraft]
+    let asOfMs: Int64
+    let reported: Int
 }
 
 // MARK: - Where to look
@@ -251,10 +322,23 @@ public final class TrafficService {
         case failed(String, retryMs: Int64)
     }
 
+    public enum FeedDataStatus: Equatable {
+        case none, empty, noPositions, fresh, stale
+    }
+
+    public struct FeedIssue: Equatable {
+        public let code: String
+        public let message: String
+        public let retryAtMs: Int64
+    }
+
     /// The current set, nearest the reference first (<= 32, <= 30 km).
     public private(set) var aircraft: [TrafficAircraft] = []
-    /// When the set was received (TrafficRules.nowMs clock); nil: no source.
+    /// Effective time of the source set (TrafficRules.nowMs clock); nil: no source.
     public private(set) var dataMs: Int64? = nil
+    public private(set) var lastSuccessfulFetchMs: Int64?
+    public private(set) var feedIssue: FeedIssue?
+    public var feedErrorCode: String? { feedIssue?.code }
     /// The last evaluation, ages rounded to whole seconds so that a tick that
     /// changes nothing on screen publishes nothing.
     public private(set) var result = TrafficResult.empty
@@ -273,7 +357,8 @@ public final class TrafficService {
     @ObservationIgnored private var demand: Demand = .idle
     @ObservationIgnored private var pollArea: AdsbArea?
     @ObservationIgnored private var lastFetchMs: Int64?
-    @ObservationIgnored private var lastFailure: (message: String, retryMs: Int64)?
+    @ObservationIgnored private var lastFailure: FeedIssue?
+    private var lastReplyStatus: FeedDataStatus = .none
     @ObservationIgnored private var lastPushMs: Int64? = nil
     @ObservationIgnored private var pushedDataMs: Int64? = nil
     /// Bumped by clear() and pause(): a fetch that started before must not
@@ -291,13 +376,28 @@ public final class TrafficService {
     public func alert(forHex hex: String) -> TrafficAlert? { result.alert(forHex: hex) }
 
     var watchLabel: String {
-        status == .idle ? "ADS-B waiting for a drone or the visible map" : result.summary
+        if status == .idle { return "ADS-B waiting for a drone or the visible map" }
+        if status == .waiting && dataMs == nil { return "Waiting for ADS-B data" }
+        if result.stale { return result.summary }
+        switch lastReplyStatus {
+        case .empty: return result.summary + " · source reported no contacts in the query area"
+        case .noPositions: return result.summary + " · source reported no usable positions"
+        default: return result.summary
+        }
+    }
+
+    public func dataStatus(nowMs: Int64) -> FeedDataStatus {
+        guard let dataMs else { return .none }
+        return TrafficRules.ageS(seenMs: dataMs, nowMs: nowMs) > TrafficRules.staleS ? .stale : lastReplyStatus
     }
 
     public func clear() {
         generation += 1
         aircraft = []
         dataMs = nil
+        lastSuccessfulFetchMs = nil
+        lastReplyStatus = .none
+        feedIssue = nil
         result = .empty
         publishedSecond = .min
         state = TrafficState()
@@ -314,6 +414,8 @@ public final class TrafficService {
     public func updateAircraft(_ list: [TrafficAircraft], dataMs: Int64) {
         if list != aircraft { aircraft = list }
         self.dataMs = dataMs
+        let next: FeedDataStatus = list.isEmpty ? .empty : .fresh
+        if next != lastReplyStatus { lastReplyStatus = next }
     }
 
     /// Backed-off delay after `failures` consecutive failures: 20, 40, 80,
@@ -356,6 +458,7 @@ public final class TrafficService {
         demand = .idle
         pollArea = nil
         status = .off
+        feedIssue = nil
     }
 
     /// One explicit fetch, used by tests with an injected source.
@@ -368,7 +471,9 @@ public final class TrafficService {
     private func updatePollingStatus(explicit: Bool = false) {
         let interval = explicit ? Self.intervalMs : (demand.intervalMs ?? Self.intervalMs)
         let normal = lastFetchMs.map { $0 + interval } ?? 0
-        nextFetchMs = max(normal, lastFailure?.retryMs ?? 0)
+        nextFetchMs = max(normal, lastFailure?.retryAtMs ?? 0)
+        let nextIssue = lastFailure.map { FeedIssue(code: $0.code, message: $0.message, retryAtMs: nextFetchMs) }
+        if nextIssue != feedIssue { feedIssue = nextIssue }
         let nextStatus: FeedStatus
         if !explicit && demand == .idle {
             nextStatus = .idle
@@ -391,11 +496,14 @@ public final class TrafficService {
             return
         }
         do {
-            let data = try await fetcher.data(from: url)
+            let download = try await fetcher.download(from: url)
             let rx = clock()
-            let fresh = try AdsbLol.parse(data, receivedMs: rx)
+            let snapshot = try AdsbLol.snapshot(download, receivedMs: rx)
             if gen == generation && (!scheduled || (demand != .idle && pollArea != nil)) {
-                install(fresh, receivedMs: rx, area: ref)
+                if let dataMs, snapshot.asOfMs < dataMs { throw AdsbError.staleAnswer }
+                install(snapshot.aircraft, receivedMs: snapshot.asOfMs, area: ref, nowMs: rx)
+                lastSuccessfulFetchMs = rx
+                lastReplyStatus = snapshot.reported == 0 ? .empty : snapshot.aircraft.isEmpty ? .noPositions : .fresh
             }
             lastFetchMs = rx
             lastFailure = nil
@@ -404,6 +512,7 @@ public final class TrafficService {
             failures += 1
             let now = max(clock(), started)
             lastFetchMs = now
+            let code = (error as? AdsbError)?.code ?? "network"
             let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             var retry = now + Self.backoffMs(failures: failures)
             switch error as? AdsbError {
@@ -413,7 +522,7 @@ public final class TrafficService {
                 retry = max(retry, AdsbError.retryTime(nil, nowMs: now))
             default: break
             }
-            lastFailure = (why, retry)
+            lastFailure = FeedIssue(code: code, message: why, retryAtMs: retry)
         }
         if gen == generation { updatePollingStatus(explicit: !scheduled) }
     }
@@ -421,10 +530,10 @@ public final class TrafficService {
     /// Keep the fresh answer, plus earlier aircraft it no longer lists while
     /// their positions are under 60 s old; then the 32 nearest within the
     /// area's radius (anything beyond it is dropped).
-    func install(_ fresh: [TrafficAircraft], receivedMs rx: Int64, area ref: AdsbArea) {
+    func install(_ fresh: [TrafficAircraft], receivedMs rx: Int64, area ref: AdsbArea, nowMs: Int64? = nil) {
         area = ref
         var byHex: [String: TrafficAircraft] = [:]
-        for a in aircraft where a.ageS(nowMs: rx) <= TrafficRules.presentS { byHex[a.hex] = a }
+        for a in aircraft where a.ageS(nowMs: nowMs ?? rx) <= TrafficRules.presentS { byHex[a.hex] = a }
         for a in fresh {
             if let old = byHex[a.hex], old.seenMs > a.seenMs { continue }   // keep the newer position
             byHex[a.hex] = a

@@ -173,14 +173,26 @@ class AdsbSource {
   static List<TrafficAircraft> parse(String body, int nowMs) {
     final v = jsonDecode(body);
     if (v is! Map<String, dynamic>) throw const FormatException('Expected a readsb object');
+    num? nonnegativeNumber(Object? value) {
+      if (value == null) return null;
+      if (value is num && value.isFinite && value >= 0) return value;
+      throw const FormatException('Invalid readsb snapshot metadata');
+    }
+
+    final total = nonnegativeNumber(v['total']);
+    final at = nonnegativeNumber(v['now']);
     final ac = v['ac'];
     if (ac is! List) {
-      // Some empty readsb replies omit "ac" or set it to null. An empty
-      // object or a nonempty total without its list is not a fresh answer.
-      final total = v['total'];
-      final at = v['now'];
-      if (ac == null && (total == 0 || (total == null && at is num && at.isFinite && at >= 0))) return const [];
+      // Some empty readsb replies omit "ac" or set it to null. Require
+      // explicit zero results or a timestamp when there is no count.
+      if (ac == null && (total == 0 || (total == null && at != null))) {
+        return const [];
+      }
       throw const FormatException('Expected a readsb aircraft list');
+    }
+    // readsb counts raw rows, including aircraft without a usable position.
+    if (total != null && total != ac.length) {
+      throw const FormatException('Incomplete readsb aircraft list');
     }
     final out = <TrafficAircraft>[];
     for (final a in ac) {
@@ -243,6 +255,7 @@ class AdsbAnswer {
 class TrafficMonitor {
   List<TrafficAircraft> aircraft = const [];
   int? dataMs; // when the set was fetched; null: no source
+  bool lastResponseEmpty = false; // the latest reply before merging held positions
   AdsbArea? area; // where it was asked for
   TrafficResult result = TrafficResult.empty;
   TrafficState _state = TrafficState();
@@ -272,6 +285,7 @@ class TrafficMonitor {
     cand.sort((x, y) => x.$1 != y.$1 ? x.$1.compareTo(y.$1) : x.$2.hex.compareTo(y.$2.hex));
     aircraft = cand.take(TrafficRules.maxAircraft).map((c) => c.$2).toList();
     dataMs = fetchedMs;
+    lastResponseEmpty = list.isEmpty;
     this.area = area;
   }
 
@@ -292,6 +306,7 @@ class TrafficMonitor {
   void clear() {
     aircraft = const [];
     dataMs = null;
+    lastResponseEmpty = false;
     area = null;
     result = TrafficResult.empty;
     _state = TrafficState();

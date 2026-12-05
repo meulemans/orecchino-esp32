@@ -84,6 +84,7 @@ struct RidMessage: Decodable {
     var wifi_frames: Int? = nil
     var ble_advs: Int? = nil
     var rid: Int? = nil
+    var rid_paused: Bool? = nil   // hb: spectrum analyzer owns the receiver's radios
     var dropped: Int? = nil
     var ble: Bool? = nil
     var ble_ext: Bool? = nil

@@ -46,7 +46,7 @@
 #pragma once
 // Before the includes: ble_link.h puts the version in its Device Info.
 #define FW_NAME    "orecchino"
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.7.1"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <stdarg.h>
@@ -723,7 +723,7 @@ static size_t format_rid(const RidEvt* e, const OdidUas* u, const Track* t) {
 static TaskHandle_t s_rx_task = nullptr;
 #endif
 
-static void emit_heartbeat() {
+static void emit_heartbeat(bool rid_paused) {
   // Optional fields: BLE and USB drops when there were any, and on the
   // device the decode task's least free stack (bytes), to size
   // RX_TASK_STACK from.
@@ -743,11 +743,11 @@ static void emit_heartbeat() {
 #endif
   (void)o;
   host_printf("{\"type\":\"hb\",\"up\":%lu,\"wifi_frames\":%lu,\"ble_advs\":%lu,"
-              "\"rid\":%lu,\"dropped\":%lu,\"ch\":%u,\"ble\":%s,\"ble_ext\":%s%s}\n",
+              "\"rid\":%lu,\"dropped\":%lu,\"ch\":%u,\"ble\":%s,\"ble_ext\":%s,\"rid_paused\":%s%s}\n",
               (unsigned long)millis(),
               (unsigned long)s_cnt_wifi_frames, (unsigned long)s_cnt_ble_advs,
               (unsigned long)s_cnt_rid, (unsigned long)s_cnt_dropped, s_cur_chan,
-              s_ble_ok ? "true" : "false", s_ble_ext ? "true" : "false", extra);
+              s_ble_ok ? "true" : "false", s_ble_ext ? "true" : "false", rid_paused ? "true" : "false", extra);
 }
 
 // ---------------------------------------------- host context (home + TFRs)
@@ -1679,6 +1679,6 @@ static void rx_tick(uint32_t now) {
 
   if (now - last_hb >= 2000) {
     last_hb = now;
-    emit_heartbeat();
+    emit_heartbeat(paused);
   }
 }

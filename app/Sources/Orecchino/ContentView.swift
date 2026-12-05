@@ -73,6 +73,7 @@ extension ReceiverHealth {
         case .searching:      return Theme.warn
         case .waitingForData: return Theme.muted
         case .receiving:      return Theme.ok
+        case .paused:         return Theme.warn
         case .stalled:        return Theme.warn
         }
     }
@@ -81,6 +82,7 @@ extension ReceiverHealth {
         case .searching:      return "cable.connector"
         case .waitingForData: return "hourglass"
         case .receiving:      return "antenna.radiowaves.left.and.right"
+        case .paused:         return "pause.circle"
         case .stalled:        return "antenna.radiowaves.left.and.right.slash"
         }
     }

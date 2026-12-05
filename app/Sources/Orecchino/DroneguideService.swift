@@ -77,7 +77,7 @@ final class DroneguideService {
     func stale(at now: Date) -> Bool {
         guard let snapshotAt else { return false }
         let age = now.timeIntervalSince(snapshotAt)
-        return !liveEnabled || refreshError != nil || age < 0 || age > 2 * DroneguideWFS.refreshInterval
+        return !liveEnabled || refreshError != nil || age < 0 || age >= 2 * DroneguideWFS.refreshInterval
     }
 
     func activity(for zone: DroneguideZone, at now: Date) -> DroneguideActivity {

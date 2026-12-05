@@ -1,0 +1,16 @@
+{
+  "snapshotAt": "2026-11-19T10:00:00Z",
+  "zoneIds": ["boundary", "ground", "unknown-activity"],
+  "unknownAltitudeCount": 1,
+  "live": [
+    {"at": "2026-11-19T09:59:59Z", "stale": true, "activeIds": [], "unknownIds": ["boundary", "ground", "unknown-activity"]},
+    {"at": "2026-11-19T10:00:00Z", "stale": false, "activeIds": ["boundary"], "unknownIds": ["unknown-activity"]},
+    {"at": "2026-11-19T10:29:59Z", "stale": false, "activeIds": ["boundary"], "unknownIds": ["unknown-activity"]},
+    {"at": "2026-11-19T10:30:00Z", "stale": true, "activeIds": [], "unknownIds": ["boundary", "ground", "unknown-activity"]}
+  ],
+  "imported": [
+    {"at": "2026-11-19T10:00:00Z", "stale": false, "activeIds": ["boundary"], "unknownIds": ["unknown-activity"]},
+    {"at": "2026-11-19T10:20:00Z", "stale": false, "activeIds": ["ground"], "unknownIds": ["unknown-activity"]},
+    {"at": "2026-11-19T11:00:00Z", "stale": false, "activeIds": [], "unknownIds": ["unknown-activity"]}
+  ]
+}

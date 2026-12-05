@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +20,18 @@ import (
 )
 
 const defaultTrafficSource = "https://api.adsb.lol/v2/point/{lat}/{lon}/{radius}"
+
+var (
+	errAirInvalidReply = errors.New("unexpected ADS-B reply")
+	errAirStaleReply   = errors.New("ADS-B source returned an outdated reply")
+)
+
+type airADSBReply struct {
+	Aircraft   []airAircraft
+	AsOf       time.Time
+	ReceivedAt time.Time
+	Reported   int
+}
 
 type airArea struct {
 	Center  GeoPoint
@@ -107,7 +121,7 @@ func airRetryAfter(header string, now time.Time, dailyQuota bool) time.Time {
 	return time.Time{}
 }
 
-func airFetch(ctx context.Context, client *http.Client, template string, area airArea) ([]airAircraft, error) {
+func airFetch(ctx context.Context, client *http.Client, template string, area airArea) (airADSBReply, error) {
 	radius := strconv.Itoa(max(1, int(math.Ceil(area.RadiusM/1852-1e-9))))
 	address := strings.NewReplacer(
 		"{lat}", fmt.Sprintf("%.2f", area.Center.Lat),
@@ -116,20 +130,21 @@ func airFetch(ctx context.Context, client *http.Client, template string, area ai
 	).Replace(template)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return nil, errors.New("invalid ADS-B URL")
+		return airADSBReply{}, errors.New("invalid ADS-B URL")
 	}
 	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Cache-Control", "no-cache")
 	request.Header.Set("User-Agent", "Orecchino/1.0 (Windows; ADS-B conflict watch)")
 	response, err := client.Do(request)
 	if err != nil {
 		var requestError *url.Error
 		if errors.As(err, &requestError) {
-			return nil, requestError.Err
+			return airADSBReply{}, requestError.Err
 		}
-		return nil, err
+		return airADSBReply{}, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if response.StatusCode != http.StatusOK {
 		err := airFetchHTTPError{Status: response.StatusCode}
 		if err.Status == http.StatusTooManyRequests || err.Status == http.StatusServiceUnavailable {
 			// adsb.lol's public daily quota resets at midnight UTC; a
@@ -138,16 +153,16 @@ func airFetch(ctx context.Context, client *http.Client, template string, area ai
 				strings.EqualFold(request.URL.Hostname(), "api.adsb.lol")
 			err.RetryAt = airRetryAfter(response.Header.Get("Retry-After"), time.Now(), dailyQuota)
 		}
-		return nil, err
+		return airADSBReply{}, err
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
 	if err != nil {
-		return nil, err
+		return airADSBReply{}, err
 	}
 	if len(data) > 4*1024*1024 {
-		return nil, errors.New("ADS-B answer exceeds 4 MB")
+		return airADSBReply{}, fmt.Errorf("%w: response exceeds 4 MB", errAirInvalidReply)
 	}
-	return airParseADSB(data, time.Now())
+	return airReadADSBReply(data, time.Now(), response.Header.Get("Age"))
 }
 
 func airValue(value any) *float64 {
@@ -244,19 +259,72 @@ func airParseWire(item map[string]any, received time.Time) (airAircraft, bool) {
 	}, true
 }
 
-func airParseADSB(data []byte, received time.Time) ([]airAircraft, error) {
+func airADSBEnvelope(data []byte) ([]json.RawMessage, float64, error) {
 	var response map[string]json.RawMessage
 	if err := json.Unmarshal(data, &response); err != nil {
-		return nil, errors.New("unreadable ADS-B answer")
+		return nil, 0, errAirInvalidReply
 	}
+	var total, stamp float64
+	totalKnown := len(response["total"]) != 0 && !bytes.Equal(response["total"], []byte("null"))
+	stampKnown := len(response["now"]) != 0 && !bytes.Equal(response["now"], []byte("null"))
+	if totalKnown && (json.Unmarshal(response["total"], &total) != nil || total < 0 || total != math.Trunc(total)) ||
+		stampKnown && (json.Unmarshal(response["now"], &stamp) != nil || stamp < 0) {
+		return nil, 0, errAirInvalidReply
+	}
+
 	var list []json.RawMessage
-	if raw := response["ac"]; raw != nil {
-		if err := json.Unmarshal(raw, &list); err != nil {
-			return nil, errors.New("unreadable ADS-B aircraft list")
+	if raw := response["ac"]; raw == nil || bytes.Equal(raw, []byte("null")) {
+		// readsb can omit the list or put null in it for an empty answer.
+		if total > 0 || !totalKnown && !stampKnown {
+			return nil, 0, errAirInvalidReply
 		}
-	} else if response["now"] == nil && response["total"] == nil {
-		return nil, errors.New("missing ADS-B aircraft list")
+	} else if json.Unmarshal(raw, &list) != nil || totalKnown && total != float64(len(list)) {
+		return nil, 0, errAirInvalidReply
 	}
+	return list, stamp, nil
+}
+
+func airParseADSB(data []byte, received time.Time) ([]airAircraft, error) {
+	list, _, err := airADSBEnvelope(data)
+	if err != nil {
+		return nil, err
+	}
+	return airADSBPositions(list, received), nil
+}
+
+func airReadADSBReply(data []byte, received time.Time, httpAge string) (airADSBReply, error) {
+	list, stamp, err := airADSBEnvelope(data)
+	if err != nil {
+		return airADSBReply{}, err
+	}
+	maxAge := time.Duration(trafficFresh) * time.Second
+	age := time.Duration(0)
+	if seconds, err := strconv.ParseUint(strings.TrimSpace(httpAge), 10, 64); err == nil {
+		if seconds > trafficFresh {
+			return airADSBReply{}, errAirStaleReply
+		}
+		age = time.Duration(seconds) * time.Second
+	}
+	// readsb variants use either seconds or milliseconds since the Unix
+	// epoch. Some compatible sources omit it or report only a small counter.
+	if stamp >= 1e9 && stamp < 1e10 {
+		stamp *= 1000
+	}
+	if stamp >= 1e12 && stamp < 1e13 {
+		delta := received.Sub(time.UnixMilli(int64(stamp)))
+		if delta > maxAge || delta < -maxAge {
+			return airADSBReply{}, errAirStaleReply
+		}
+		age = max(age, delta)
+	}
+	asOf := received.Add(-age)
+	current := slices.DeleteFunc(airADSBPositions(list, asOf), func(aircraft airAircraft) bool {
+		return airAge(aircraft.Seen, received) > trafficPresent
+	})
+	return airADSBReply{Aircraft: current, AsOf: asOf, ReceivedAt: received, Reported: len(list)}, nil
+}
+
+func airADSBPositions(list []json.RawMessage, asOf time.Time) []airAircraft {
 	out := make([]airAircraft, 0, len(list))
 	for _, raw := range list {
 		var item map[string]any
@@ -280,11 +348,11 @@ func airParseADSB(data []byte, received time.Time) ([]airAircraft, error) {
 		if geometric := airScale(item["alt_geom"], trafficFeet); geometric != nil {
 			wire["altg_m"] = *geometric
 		}
-		if aircraft, ok := airParseWire(wire, received); ok {
+		if aircraft, ok := airParseWire(wire, asOf); ok {
 			out = append(out, aircraft)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func airMerge(old, new []airAircraft, area airArea, now time.Time) []airAircraft {

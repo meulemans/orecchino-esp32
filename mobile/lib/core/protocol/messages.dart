@@ -86,6 +86,7 @@ class HeartbeatMessage extends HostMessage {
   final int? channel;
   final bool? bleActive;
   final bool? bleExtActive;
+  final bool? ridPaused;
   final int? bleDrops;
 
   /// Feed lines the board's USB host link dropped ("usb_drop"; only sent
@@ -101,6 +102,7 @@ class HeartbeatMessage extends HostMessage {
     this.channel,
     this.bleActive,
     this.bleExtActive,
+    this.ridPaused,
     this.bleDrops,
     this.usbDrops,
   }) : super('hb');
@@ -115,6 +117,7 @@ class HeartbeatMessage extends HostMessage {
       channel: _int(json['ch']),
       bleActive: _bool(json['ble']),
       bleExtActive: _bool(json['ble_ext']),
+      ridPaused: _bool(json['rid_paused']),
       bleDrops: _int(json['ble_drop']),
       usbDrops: _int(json['usb_drop']),
     );

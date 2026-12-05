@@ -54,6 +54,7 @@ static Arduino_ESP32RGBPanel* s_panel;
 static Arduino_RGB_Display*   s_gfx;
 static Arduino_Canvas*        s_cv;      // 480x480, rotation 2 (chrome/markers)
 static Arduino_Canvas*        s_world;   // 768x768, rotation 0 (3x3 tiles)
+static bool     s_display_ready = false;
 static PNG  s_png;
 static File s_pngFile;
 static int  s_blit_x, s_blit_y;
@@ -917,12 +918,13 @@ bool display_begin() {
   s_cv->setFont(nullptr);
   s_cv->flush();
   analogWrite(GFX_BL, s_bl_target);  // first frame is clean — lights on
+  s_display_ready = true;
   return true;
 }
 
 void display_render(const Track* tracks, int n, const DisplayStats& st,
                     uint32_t now) {
-  if (!s_gfx) return;
+  if (!s_display_ready) return;
   s_tr = tracks;
   s_tr_n = n;
   s_now_ms = now;
@@ -962,6 +964,7 @@ void display_render(const Track* tracks, int n, const DisplayStats& st,
 }
 
 bool display_map_center(double* lat, double* lon) {
+  if (!s_display_ready) return false;
   *lat = s_lat;
   *lon = s_lon;
   return true;
@@ -969,12 +972,15 @@ bool display_map_center(double* lat, double* lon) {
 
 void display_force_redraw() { s_dirty = 1; }
 
+static void leave_spectrum() {
+  if (!s_spec_mode) return;
+  s_spec_mode = false;
+  spectrum_stop();
+}
+
 void display_sync_status(uint32_t files_done) {
-  if (!s_gfx) return;
-  if (s_spec_mode) {
-    s_spec_mode = false;  // a tile push takes the screen back
-    spectrum_stop();
-  }
+  if (!s_display_ready) return;
+  leave_spectrum();   // a tile push takes the screen back
   static uint32_t last = 0;
   uint32_t now = millis();
   if (now - last < 500) return;
@@ -997,7 +1003,7 @@ void display_sync_status(uint32_t files_done) {
 }
 
 void display_tick(uint32_t now) {
-  if (!s_gfx) return;
+  if (!s_display_ready) return;
 
   // Solar ambient night-mode auto-dimming
   if (now - s_last_solar_eval >= 10000 || s_last_solar_eval == 0) {
@@ -1056,14 +1062,14 @@ void display_tick(uint32_t now) {
   }
   if (!btn && btn_was && !hold_fired) {
     if (now - btn_down_ms >= STANDBY_HOLD_MS) {
-      // Standby / screen blanking
+      // Standby blanks the display but leaves Remote ID reception running.
+      leave_spectrum();
       s_standby = true;
       analogWrite(GFX_BL, 0);
     } else {
       // Short click
       if (s_spec_mode) {
-        s_spec_mode = false;
-        spectrum_stop();
+        leave_spectrum();
       } else {
         s_list_mode = !s_list_mode;
       }

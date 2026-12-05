@@ -365,6 +365,11 @@ they are cached on the phone (up to 50 MB).
 
 ## ADS-B status and request limits
 
+Open **Detectors → Settings → Local status** to check when the last receiver
+message or location fix arrived, whether the firmware paused Remote ID, the
+state of the ADS-B feed, and the time and activity status of the latest
+Droneguide data. The screen does not include location coordinates.
+
 ADS-B starts when the phone or a paired receiver hears a drone. It polls
 every 10 seconds in Full or Balanced and every 30 seconds in Saver until
 the last detection is more than 60 seconds old. Without a drone, the app
@@ -484,7 +489,7 @@ The app targets iOS and Android only (plan §5); there is no macOS, web or
 desktop build. Identifiers: iOS bundle ID and Android application ID
 `dev.bentley.orecchino.mobile` (the Mac app is `dev.bentley.orecchino`),
 display name "Orecchino". The version is `version:` in `pubspec.yaml`
-(`0.7.0+1`, matching firmware 0.7.0), which Flutter turns into
+(`0.7.1+2`, matching firmware 0.7.1), which Flutter turns into
 `CFBundleShortVersionString`/`CFBundleVersion` and
 `versionName`/`versionCode`.
 
@@ -525,6 +530,14 @@ configuration; that is the Flutter template and only affects `--profile`
 builds.
 
 ### Signing an Android release
+
+On Windows, run `./mobile/tool/build_android.ps1` from the repository root
+with Flutter and the Android tools on your `PATH`. Use
+`./mobile/tool/build_android.ps1 -Format appbundle` for Google Play. You can
+also run the script by absolute path from another working directory. It
+uses the original `mobile/android/key.properties` and its referenced
+keystore. If the file went missing during a checkout or extraction,
+restore it and the existing keystore from your own backup before building.
 
 The release build type is signed only with your upload key; it is never
 signed with the debug key. Without the key the release build comes out

@@ -1,0 +1,99 @@
+{
+  "type": "FeatureCollection",
+  "numberMatched": 5,
+  "numberReturned": 5,
+  "features": [
+    {
+      "type": "Feature",
+      "id": "boundary",
+      "properties": {
+        "restriction": "PROHIBITED",
+        "lower_limit_altitude": 500,
+        "lower_limit_reference": "AGL",
+        "lower_limit_unit": "F",
+        "upper_limit_altitude": 900,
+        "upper_limit_reference": "AGL",
+        "upper_limit_unit": "F",
+        "active_at_window_start": 0,
+        "active_within_window": 0,
+        "validFrom": "2026-11-19T10:00:00Z",
+        "validUntil": "2026-11-19T10:20:00Z"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[4.30, 50.80], [4.31, 50.80], [4.31, 50.81], [4.30, 50.80]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "ground",
+      "properties": {
+        "restriction": "PROHIBITED",
+        "lower_limit_altitude": -50,
+        "lower_limit_reference": "AGL",
+        "lower_limit_unit": "M",
+        "upper_limit_altitude": 0,
+        "upper_limit_reference": "AGL",
+        "upper_limit_unit": "M",
+        "active_at_window_start": 1,
+        "active_within_window": 1,
+        "validFrom": "2026-11-19T10:20:00Z",
+        "validUntil": "2026-11-19T11:00:00Z"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[4.31, 50.80], [4.32, 50.80], [4.32, 50.81], [4.31, 50.80]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "unknown-activity",
+      "properties": {
+        "restriction": "PROHIBITED",
+        "lower_limit_altitude": 0,
+        "lower_limit_reference": "GND",
+        "lower_limit_unit": "M"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[4.32, 50.80], [4.33, 50.80], [4.33, 50.81], [4.32, 50.80]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "above-band",
+      "properties": {
+        "restriction": "PROHIBITED",
+        "lower_limit_altitude": 500.1,
+        "lower_limit_reference": "AGL",
+        "lower_limit_unit": "F",
+        "upper_limit_altitude": 900,
+        "upper_limit_reference": "AGL",
+        "upper_limit_unit": "F",
+        "active_at_window_start": 0
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[4.33, 50.80], [4.34, 50.80], [4.34, 50.81], [4.33, 50.80]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "unknown-height",
+      "properties": {
+        "restriction": "PROHIBITED",
+        "lower_limit_altitude": 20,
+        "lower_limit_reference": "MSL",
+        "lower_limit_unit": "M",
+        "upper_limit_altitude": 140,
+        "upper_limit_reference": "MSL",
+        "upper_limit_unit": "M",
+        "active_at_window_start": 0
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[4.34, 50.80], [4.35, 50.80], [4.35, 50.81], [4.34, 50.80]]]
+      }
+    }
+  ]
+}

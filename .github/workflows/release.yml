@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Prospective version tag for this non-publishing build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Resolve release version and revision
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.revision.outputs.commit }}
+      tag: ${{ steps.revision.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate version tag and commit
+        id: revision
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo 'Use a vMAJOR.MINOR.PATCH tag such as v1.2.3 or v1.2.3-rc.1.' >&2
+            exit 1
+          fi
+          commit="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$commit" = "$(git rev-parse HEAD)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$commit" = "$(git rev-parse "$GITHUB_REF^{commit}")"
+          fi
+          printf 'commit=%s\ntag=%s\n' "$commit" "$TAG" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows x64 app
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app-windows/go.mod
+          cache-dependency-path: app-windows/go.sum
+      - name: Test and build Windows GUI executable
+        working-directory: app-windows
+        env:
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          go test -mod=vendor ./...
+          mkdir -p "$RUNNER_TEMP/release"
+          exe="$RUNNER_TEMP/release/Orecchino.exe"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -trimpath \
+            -buildvcs=true -ldflags '-H windowsgui' -o "$exe" .
+          go version -m "$exe" | grep -Fx $'\tbuild\tvcs.revision='"$REVISION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/release/Orecchino.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: macOS universal app
+    needs: prepare
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - name: Test and build both macOS architectures
+        working-directory: app
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          swift test
+          Scripts/make_app.sh
+          # A single multi-arch SwiftPM build selects the Xcode backend. Match
+          # the app script's native backend and combine the two slices instead.
+          settings=(--configuration release --build-system native --triple arm64-apple-macosx14.0
+                    --sdk "$(xcrun --sdk macosx --show-sdk-path)" --scratch-path "$RUNNER_TEMP/swift-arm64")
+          swift build "${settings[@]}"
+          arm_bin="$(swift build "${settings[@]}" --show-bin-path)/Orecchino"
+          app=build/Orecchino.app
+          executable="$app/Contents/MacOS/Orecchino"
+          xcrun lipo -create "$executable" "$arm_bin" -output "$RUNNER_TEMP/Orecchino"
+          install -m 755 "$RUNNER_TEMP/Orecchino" "$executable"
+          xcrun lipo "$executable" -verify_arch x86_64 arm64
+          version="${TAG#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%-*}" "$app/Contents/Info.plist"
+          printf 'Tag: %s\nCommit: %s\n' "$TAG" "$REVISION" > "$app/Contents/Resources/REVISION.txt"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          mkdir -p "$RUNNER_TEMP/release"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/release/macOS-universal.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: ${{ runner.temp }}/release/macOS-universal.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  firmware:
+    name: Board firmware
+    needs: prepare
+    uses: ./.github/workflows/firmware.yml
+    with:
+      revision: ${{ needs.prepare.outputs.revision }}
+      package: true
+
+  package:
+    name: Package and verify release assets
+    needs: [prepare, windows, macos, firmware]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      REVISION: ${{ needs.prepare.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/artifacts
+      - name: Assemble and verify every release asset
+        run: |
+          tools/package_release.sh "$TAG" "$REVISION" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push'
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      REVISION: ${{ needs.prepare.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: packages-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/release
+
+      - name: Publish only after every asset has been uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An annotated tag's peeled commit wins over its tag object SHA.
+          remote_revision="$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}" |
+            awk -v ref="$GITHUB_REF" '$2 == ref { tag = $1 } $2 == ref "^{}" { commit = $1 } END { print commit ? commit : tag }')"
+          test "$remote_revision" = "$REVISION"
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Built from commit \`$REVISION\`.
+
+          - **Complete project + Windows x64** contains the tagged source and \`app-windows/Orecchino.exe\`.
+          - **Windows x64** is a standalone app ZIP for Windows 10/11 with Microsoft Edge WebView2. The executable is unsigned.
+          - **macOS universal** contains an app for Intel and Apple silicon on macOS 14 or later. It is ad-hoc signed and has no Developer ID signature or Apple notarization.
+          - **Firmware** packages identify their exact board and include the flash command in \`FIRMWARE.txt\`.
+
+          \`SHA256SUMS.txt\` covers all ZIPs and \`REVISION.txt\`.
+          EOF
+
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS.txt
+          # With assets, gh creates a draft, uploads every asset, then publishes.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Orecchino $TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${flags[@]}" ./*.zip SHA256SUMS.txt REVISION.txt

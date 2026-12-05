@@ -1,5 +1,5 @@
-# Host tests, the Mac app, the phone app, and a compile of every board
-# sketch. Nothing here touches hardware; flashing stays in tools/flash_*.sh.
+# Host tests, native app builds, and a compile of every board sketch.
+# Nothing here touches hardware; flashing stays in tools/flash_*.sh.
 name: CI
 
 on:
@@ -18,8 +18,6 @@ concurrency:
 env:
   # Pinned to what the flash scripts are developed against.
   ARDUINO_CLI_VERSION: "1.5.1"
-  ESP32_CORE: "esp32:esp32@3.3.11"
-  ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: https://espressif.github.io/arduino-esp32/package_esp32_index.json
   FLUTTER_VERSION: "3.47.5"
 
 jobs:
@@ -48,7 +46,7 @@ jobs:
         run: shellcheck tools/*.sh tests/*.sh
 
       - name: actionlint
-        run: actionlint .github/workflows/ci.yml
+        run: actionlint
 
       # A script rewritten through a temp file loses its execute bit, and the
       # host tests then stop at "Permission denied". tools/flash_common.sh is
@@ -63,7 +61,7 @@ jobs:
             exit 1
           fi
 
-  # Use the Intel macOS pool for the two native jobs. The Arm64 pool has
+  # Use the Intel macOS pool for the native jobs. The Arm64 pool has
   # repeatedly left them queued until GitHub canceled them.
   host-tests:
     name: Host tests (tests/run_tests.sh)
@@ -112,7 +110,7 @@ jobs:
           fi
 
   mac-app:
-    name: Mac app (swift test)
+    name: Mac app (swift test + bundle)
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -122,6 +120,108 @@ jobs:
       - name: swift test
         working-directory: app
         run: swift test
+      - name: Build and verify the Mac app bundle
+        working-directory: app
+        run: |
+          Scripts/make_app.sh
+          test -x build/Orecchino.app/Contents/MacOS/Orecchino
+          plutil -lint build/Orecchino.app/Contents/Info.plist
+          codesign --verify --strict build/Orecchino.app
+
+  windows-app:
+    name: Windows app (Go test + WebView2 demo)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app-windows
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app-windows/go.mod
+          cache-dependency-path: app-windows/go.sum
+      - name: Go test
+        run: go test -mod=vendor ./...
+      - name: Build the Windows executable
+        run: go build -mod=vendor -trimpath -ldflags '-H windowsgui' -o Orecchino.exe .
+      - name: Ensure the WebView2 Evergreen Runtime is installed
+        run: |
+          $clientId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$clientId"
+            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$clientId"
+          )
+          $installed = $keys | Where-Object {
+            $version = Get-ItemPropertyValue -Path $_ -Name pv -ErrorAction SilentlyContinue
+            $version -and [version]$version -gt [version]'0.0.0.0'
+          }
+          if (-not $installed) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebView2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $result = Start-Process -FilePath $installer -ArgumentList '/silent', '/install' -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "WebView2 installation failed with exit code $($result.ExitCode)." }
+          }
+      - name: Verify the native demo renders in WebView2
+        env:
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
+        run: |
+          # Poll WebView2's local DevTools endpoint with the runner's Node.js.
+          # The banner becomes visible only after the UI reads the demo state.
+          $demoTest = @'
+          import { setTimeout as delay } from 'node:timers/promises';
+
+          function demoIsVisible(url) {
+            return new Promise(resolve => {
+              const socket = new WebSocket(url);
+              const finish = visible => {
+                clearTimeout(timer);
+                socket.close();
+                resolve(visible);
+              };
+              const timer = setTimeout(() => finish(false), 2000);
+              socket.onerror = () => finish(false);
+              socket.onopen = () => socket.send(JSON.stringify({
+                id: 1,
+                method: 'Runtime.evaluate',
+                params: { expression: "document.getElementById('simulation-banner')?.hidden === false" }
+              }));
+              socket.onmessage = event => {
+                const reply = JSON.parse(event.data);
+                if (reply.id === 1) finish(reply.result?.result?.value === true);
+              };
+            });
+          }
+
+          const deadline = Date.now() + 60000;
+          let ready = false;
+          while (!ready && Date.now() < deadline) {
+            const targets = await fetch('http://127.0.0.1:9222/json/list', { signal: AbortSignal.timeout(2000) })
+              .then(response => response.json()).catch(() => []);
+            const page = targets.find(target => target.type === 'page' && target.title === 'Orecchino'
+              && target.url.startsWith('http://127.0.0.1:') && target.webSocketDebuggerUrl);
+            ready = page && await demoIsVisible(page.webSocketDebuggerUrl);
+            if (!ready) await delay(500);
+          }
+          if (!ready) throw new Error('The WebView2 demo banner did not become visible.');
+          console.log('The Windows demo rendered in WebView2.');
+          '@
+
+          $dataDir = Join-Path $env:RUNNER_TEMP 'orecchino-smoke'
+          $app = Start-Process -FilePath '.\Orecchino.exe' -ArgumentList "-demo -data-dir `"$dataDir`"" -PassThru
+          try {
+            $demoTest | node --input-type=module -
+            if ($LASTEXITCODE -ne 0) {
+              if ($app.HasExited) { throw "Orecchino exited with code $($app.ExitCode)." }
+              throw 'The Windows demo smoke test failed.'
+            }
+          }
+          finally {
+            if (-not $app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (-not $app.WaitForExit(5000)) { $app.Kill($true) }
+            }
+          }
 
   mobile:
     name: Phone app (flutter analyze + test)
@@ -143,6 +243,32 @@ jobs:
         run: flutter analyze
       - name: flutter test
         run: flutter test
+
+  ios:
+    name: iOS (unsigned device build)
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          pod --version
+      - name: flutter pub get
+        run: flutter pub get --enforce-lockfile
+      - name: Build and verify the unsigned iOS app
+        run: |
+          flutter build ios --release --no-codesign --no-pub
+          test -x build/ios/iphoneos/Runner.app/Runner
+          plutil -lint build/ios/iphoneos/Runner.app/Info.plist
 
   android:
     name: Android release build on Windows
@@ -171,6 +297,18 @@ jobs:
         # Also exercise the newer Flutter SDK used by the Windows build.
         # Its SDK packages pin different versions from the 3.47.5 lockfile.
         run: flutter pub get
+      - name: Check the release helper's missing signing configuration message
+        working-directory: .
+        run: |
+          try {
+            & ./mobile/tool/build_android.ps1
+          }
+          catch {
+            if ($_.Exception.Message -notlike 'Signing configuration missing at *') { throw }
+            Write-Host $_.Exception.Message
+            exit 0
+          }
+          throw 'The release helper did not require a signing configuration.'
       - name: Build Android release with a Windows keystore path
         run: |
           $keystore = Join-Path $env:RUNNER_TEMP 'orecchino test key.jks'
@@ -188,81 +326,5 @@ jobs:
           & $apksigner verify build/app/outputs/flutter-apk/app-release.apk
 
   firmware:
-    name: Compile ${{ matrix.sketch }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # FQBNs as in tools/flash_*.sh and README.md. The custom partition
-        # tables sit next to each sketch; firmware/libraries holds the
-        # vendored Monocypher and epdiy.
-        include:
-          - sketch: orecchino_fw
-            fqbn: esp32:esp32:XIAO_ESP32C3:PartitionScheme=huge_app
-          - sketch: orecchino_tx
-            fqbn: esp32:esp32:XIAO_ESP32C3:PartitionScheme=huge_app
-          - sketch: orecchino_sensecap
-            fqbn: esp32:esp32:esp32s3:FlashMode=qio,FlashSize=8M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,UploadSpeed=460800,CDCOnBoot=default,LoopCore=1,EventsCore=1
-          - sketch: orecchino_t5epd
-            fqbn: esp32:esp32:esp32s3:FlashMode=dio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,CDCOnBoot=cdc,LoopCore=1,EventsCore=1
-          - sketch: orecchino_tembed
-            fqbn: esp32:esp32:esp32s3:FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,CDCOnBoot=cdc,LoopCore=1,EventsCore=1
-          - sketch: orecchino_amoled
-            fqbn: esp32:esp32:esp32c6:FlashSize=16M,PartitionScheme=custom,CDCOnBoot=cdc
-    steps:
-      - uses: actions/checkout@v5
-
-      # Same install as the host-tests job (see the note there).
-      - name: Cache arduino-cli
-        uses: actions/cache@v5
-        with:
-          path: ~/.local/bin/arduino-cli
-          key: arduino-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.ARDUINO_CLI_VERSION }}
-      - name: Install arduino-cli ${{ env.ARDUINO_CLI_VERSION }}
-        run: |
-          if [ ! -x "$HOME/.local/bin/arduino-cli" ]; then
-            mkdir -p "$HOME/.local/bin"
-            curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
-              | BINDIR="$HOME/.local/bin" sh -s "$ARDUINO_CLI_VERSION"
-          fi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/arduino-cli" version
-
-      # The esp32 core and its toolchains are ~2 GB; keep them between runs.
-      # (~/.arduino15 is arduino-cli's data directory on Linux.)
-      - name: Cache the esp32 core
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.arduino15
-            !~/.arduino15/staging
-          key: arduino15-${{ runner.os }}-${{ runner.arch }}-${{ env.ESP32_CORE }}-cli${{ env.ARDUINO_CLI_VERSION }}
-
-      - name: Install the esp32 core
-        run: |
-          arduino-cli core update-index
-          arduino-cli core install "$ESP32_CORE"
-
-      # The versions these sketches are built with locally; --no-deps keeps
-      # a dependency from floating to a newer release.
-      - name: Install the libraries
-        run: |
-          arduino-cli lib update-index
-          arduino-cli lib install --no-deps \
-            "NimBLE-Arduino@2.5.1" \
-            "GFX Library for Arduino@1.6.7" \
-            "Adafruit GFX Library@1.12.6" \
-            "Adafruit BusIO@1.17.4" \
-            "PNGdec@1.1.6" \
-            "PCA95x5@0.1.3"
-
-      - name: Compile
-        env:
-          FQBN: ${{ matrix.fqbn }}
-          SKETCH: firmware/${{ matrix.sketch }}
-        run: >-
-          arduino-cli compile
-          --libraries firmware/libraries
-          --build-path "$RUNNER_TEMP/build"
-          -b "$FQBN" "$SKETCH"
+    name: Board firmware
+    uses: ./.github/workflows/firmware.yml

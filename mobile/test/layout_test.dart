@@ -15,6 +15,7 @@ import 'package:orecchino_mobile/app/app_controller.dart';
 import 'package:orecchino_mobile/core/ble/ble_service.dart';
 import 'package:orecchino_mobile/core/location/location_service.dart';
 import 'package:orecchino_mobile/data/db.dart';
+import 'package:orecchino_mobile/features/detectors/detectors_view.dart';
 import 'package:orecchino_mobile/features/live/contact_sheet.dart';
 import 'package:orecchino_mobile/main.dart';
 import 'package:orecchino_mobile/ui/glass_nav_bar.dart';
@@ -113,6 +114,21 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         expect(tester.takeException(), isNull, reason: '${d.name}: $tab');
+        if (tab == 'Detectors') {
+          final status = find.text('Local status');
+          final scrollable = find.descendant(
+              of: find.byType(DetectorsView), matching: find.byType(Scrollable));
+          await tester.scrollUntilVisible(status, 100, scrollable: scrollable);
+          await tester.tap(status);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(find.text('Simulated detector'), findsOneWidget);
+          expect(tester.takeException(), isNull, reason: '${d.name}: Local status');
+          await tester.tap(find.text('Close'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+        }
       }
     }
 

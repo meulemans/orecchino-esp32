@@ -48,6 +48,7 @@ type ReceiverStats struct {
 	WiFi        *bool  `json:"wifi,omitempty"`
 	BLE         *bool  `json:"ble,omitempty"`
 	BLEExtended *bool  `json:"bleExtended,omitempty"`
+	RIDPaused   *bool  `json:"ridPaused,omitempty"`
 	BLEDrop     *int64 `json:"bleDrop,omitempty"`
 	BLERxDrop   *int64 `json:"bleRxDrop,omitempty"`
 	USBDrop     *int64 `json:"usbDrop,omitempty"`
@@ -64,6 +65,7 @@ type ReceiverState struct {
 	Capabilities  []string      `json:"capabilities"`
 	Demo          bool          `json:"demo"`
 	Stats         ReceiverStats `json:"stats"`
+	LastMessageAt *time.Time    `json:"lastMessageAt,omitempty"`
 	Tracks        []Track       `json:"tracks"`
 	Session       uint64        `json:"session"`
 	liveRIDEpoch  uint64
@@ -91,6 +93,7 @@ type Receiver struct {
 	portError     string
 	session       uint64
 	lastHeartbeat time.Time
+	lastMessage   time.Time
 	verified      bool
 	firmware      string
 	board         string
@@ -193,6 +196,7 @@ func (r *Receiver) resetPortLocked(port string) {
 	r.port, r.portError = port, ""
 	r.session++
 	r.lastHeartbeat = time.Time{}
+	r.lastMessage = time.Time{}
 	r.verified = false
 	r.firmware, r.board, r.caps = "", "", nil
 	r.stats = ReceiverStats{}
@@ -207,6 +211,10 @@ func (r *Receiver) Snapshot() ReceiverState {
 		Board: r.board, Firmware: r.firmware, Capabilities: append([]string{}, r.caps...),
 		Demo: r.demo, Stats: r.stats, Tracks: make([]Track, 0, len(r.tracks)), Session: r.session,
 		liveRIDEpoch: r.liveRIDEpoch,
+	}
+	if !r.lastMessage.IsZero() {
+		lastMessage := r.lastMessage
+		state.LastMessageAt = &lastMessage
 	}
 	switch {
 	case r.connection == nil || r.connection.ctx.Err() != nil:
@@ -634,6 +642,7 @@ func (r *Receiver) ingestSerial(connection *receiverConnection, message map[stri
 			}
 		}
 	}
+	r.lastMessage = now
 	return true, syncClock
 }
 
@@ -666,6 +675,7 @@ func (r *Receiver) updateHeartbeatLocked(message map[string]any) {
 	if extended := boolField(message, "ble_ext"); extended != nil {
 		r.stats.BLEExtended = extended
 	}
+	r.stats.RIDPaused = boolField(message, "rid_paused")
 	r.stats.BLEDrop = counterField(message, "ble_drop")
 	r.stats.BLERxDrop = counterField(message, "ble_rx_drop")
 	r.stats.USBDrop = counterField(message, "usb_drop")

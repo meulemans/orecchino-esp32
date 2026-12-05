@@ -71,6 +71,12 @@ c++ -std=c++17 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
   -I firmware/common tests/tile_plan_test.cpp -o "$BIN/tile_plan_test"
 "$BIN/tile_plan_test"
 
+echo "== Map tile uploads (C++: interrupted transfers and verified replacement over USB and BLE)"
+c++ -std=c++17 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
+  -I tests/host_shim/tile_store -I tests/host_shim -I firmware/common \
+  tests/tile_store_test.cpp tests/host_shim/shim.cpp -o "$BIN/tile_store_test"
+"$BIN/tile_store_test"
+
 echo "== Map tile images (C++: format sniffing, the vendored JPEGDEC to grey and RGB565, the T5's re-toning)"
 # JPEGDEC does deliberate unaligned loads (fine on the S3): its own object is
 # built without UBSan, the test with it.

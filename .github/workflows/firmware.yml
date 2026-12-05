@@ -1,0 +1,158 @@
+name: Firmware builds
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Exact checkout revision for release builds
+        type: string
+      package:
+        description: Upload the flash files required by the release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ARDUINO_CLI_VERSION: '1.5.1'
+  ESP32_CORE: esp32:esp32@3.3.11
+  ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+
+jobs:
+  build:
+    name: ${{ matrix.sketch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Match the FQBNs in tools/flash_*.sh and the receiver build instructions.
+        include:
+          - sketch: orecchino_fw
+            asset: xiao-esp32-c3
+            board: Seeed XIAO ESP32-C3 (receiver)
+            chip: esp32c3
+            fqbn: esp32:esp32:XIAO_ESP32C3:PartitionScheme=huge_app
+          - sketch: orecchino_tx
+            asset: test-beacon-xiao-esp32-c3
+            board: Seeed XIAO ESP32-C3 (test beacon)
+            chip: esp32c3
+            fqbn: esp32:esp32:XIAO_ESP32C3:PartitionScheme=huge_app
+          - sketch: orecchino_sensecap
+            asset: sensecap-indicator
+            board: Seeed SenseCAP Indicator
+            chip: esp32s3
+            fqbn: esp32:esp32:esp32s3:FlashMode=qio,FlashSize=8M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,UploadSpeed=460800,CDCOnBoot=default,LoopCore=1,EventsCore=1
+          - sketch: orecchino_t5epd
+            asset: lilygo-t5epd
+            board: LilyGO T5 E-Paper S3 Pro
+            chip: esp32s3
+            fqbn: esp32:esp32:esp32s3:FlashMode=dio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,CDCOnBoot=cdc,LoopCore=1,EventsCore=1
+          - sketch: orecchino_tembed
+            asset: lilygo-t-embed-cc1101
+            board: LilyGO T-Embed CC1101
+            chip: esp32s3
+            fqbn: esp32:esp32:esp32s3:FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,CPUFreq=240,CDCOnBoot=cdc,LoopCore=1,EventsCore=1
+          - sketch: orecchino_amoled
+            asset: waveshare-amoled
+            board: Waveshare ESP32-C6-Touch-AMOLED-1.8
+            chip: esp32c6
+            fqbn: esp32:esp32:esp32c6:FlashSize=16M,PartitionScheme=custom,CDCOnBoot=cdc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Cache arduino-cli
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/bin/arduino-cli
+          key: arduino-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.ARDUINO_CLI_VERSION }}
+      - name: Install arduino-cli
+        run: |
+          if [ ! -x "$HOME/.local/bin/arduino-cli" ]; then
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
+              | BINDIR="$HOME/.local/bin" sh -s "$ARDUINO_CLI_VERSION"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/arduino-cli" version
+
+      - name: Cache ESP32 Arduino core
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.arduino15
+            !~/.arduino15/staging
+          key: arduino15-${{ runner.os }}-${{ runner.arch }}-${{ env.ESP32_CORE }}-cli${{ env.ARDUINO_CLI_VERSION }}
+      - name: Install ESP32 Arduino core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install "$ESP32_CORE"
+          arduino-cli lib update-index
+          arduino-cli lib install --no-deps \
+            'NimBLE-Arduino@2.5.1' \
+            'GFX Library for Arduino@1.6.7' \
+            'Adafruit GFX Library@1.12.6' \
+            'Adafruit BusIO@1.17.4' \
+            'PNGdec@1.1.6' \
+            'PCA95x5@0.1.3'
+
+      - name: Compile
+        env:
+          FQBN: ${{ matrix.fqbn }}
+          SKETCH: firmware/${{ matrix.sketch }}
+        run: >-
+          arduino-cli compile
+          --libraries firmware/libraries
+          --build-path "$RUNNER_TEMP/build"
+          -b "$FQBN" "$SKETCH"
+
+      - name: Stage firmware files
+        if: inputs.package
+        env:
+          SKETCH: ${{ matrix.sketch }}
+          FQBN: ${{ matrix.fqbn }}
+          CHIP: ${{ matrix.chip }}
+          BOARD: ${{ matrix.board }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          mkdir -p "$RUNNER_TEMP/release"
+          files=("$SKETCH.ino.bin" "$SKETCH.ino.bootloader.bin" "$SKETCH.ino.partitions.bin" boot_app0.bin flash_args)
+          for name in "${files[@]}"; do
+            test -s "$RUNNER_TEMP/build/$name"
+            cp "$RUNNER_TEMP/build/$name" "$RUNNER_TEMP/release/"
+          done
+          cp LICENSE THIRD_PARTY.md "$RUNNER_TEMP/release/"
+          cat > "$RUNNER_TEMP/release/FIRMWARE.txt" <<EOF
+          Orecchino firmware
+
+          Board: $BOARD
+          Chip: $CHIP
+          FQBN: $FQBN
+          Source commit: $REVISION
+          Arduino core: $ESP32_CORE
+          Arduino CLI: $ARDUINO_CLI_VERSION
+
+          Close the app or serial monitor. In this directory, replace PORT with
+          the board's serial port and flash using Espressif esptool 5:
+
+              esptool --chip $CHIP --port PORT write-flash @flash_args
+
+          See the project hardware documentation for board-specific steps.
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: release-firmware-${{ matrix.asset }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7

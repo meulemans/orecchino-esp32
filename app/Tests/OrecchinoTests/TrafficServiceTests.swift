@@ -34,10 +34,11 @@ final class FakeClock: @unchecked Sendable {
 final class FakeFetcher: AdsbFetching, @unchecked Sendable {
     var answer: Result<Data, Error>
     var urls: [URL] = []
+    var httpAge: String?
     init(_ answer: Result<Data, Error>) { self.answer = answer }
-    func data(from url: URL) async throws -> Data {
+    func download(from url: URL) async throws -> AdsbDownload {
         urls.append(url)
-        return try answer.get()
+        return AdsbDownload(data: try answer.get(), httpAge: httpAge)
     }
 }
 
@@ -91,6 +92,20 @@ final class FakeFetcher: AdsbFetching, @unchecked Sendable {
         #expect(abs((list[1].vsMps ?? 0) + 640 * 0.3048 / 60) < 1e-9)   // null geom_rate: baro_rate
         #expect(try AdsbLol.parse(Data(#"{"now":1,"total":0}"#.utf8), receivedMs: rx).isEmpty)
         #expect(throws: AdsbError.badAnswer) { try AdsbLol.parse(Data("<html>".utf8), receivedMs: rx) }
+    }
+
+    @Test func strictResponseEnvelopeDistinguishesEmptyFromIncomplete() throws {
+        let valid = [#"{"ac":[]}"#, #"{"total":0}"#, #"{"ac":null,"now":1}"#,
+                     #"{"ac":null,"total":0}"#, #"{"ac":[{"hex":"abc123"}],"total":1}"#]
+        for body in valid {
+            #expect(try AdsbLol.parse(Data(body.utf8), receivedMs: 1_000).isEmpty)
+        }
+        let invalid = [#"{}"#, #"{"ac":null}"#, #"{"ac":null,"total":2}"#, #"{"total":2}"#,
+                       #"{"ac":"unknown","total":0}"#, #"{"ac":[],"total":2}"#,
+                       #"{"ac":[],"total":false}"#, #"{"ac":null,"now":"today"}"#]
+        for body in invalid {
+            #expect(throws: AdsbError.badAnswer) { try AdsbLol.parse(Data(body.utf8), receivedMs: 1_000) }
+        }
     }
 
     @Test func url() {
@@ -163,11 +178,45 @@ final class FakeFetcher: AdsbFetching, @unchecked Sendable {
         }
         #expect(s.aircraft == held)                            // a failure keeps what there was
         #expect(s.dataMs == t0)                                // ... and its age keeps growing
-        f.answer = .success(try fixture())
+        f.answer = .success(Data(#"{"ac":[]}"#.utf8))
         c.ms += 1_000
         await s.fetchNow(area: sfoArea)
         #expect(s.failures == 0 && s.nextFetchMs == c.ms + 10_000 && s.status == .ok)
         #expect(TrafficService.backoffMs(failures: 0) == 10_000)
+    }
+
+    @MainActor @Test func cacheAgeAndBadRepliesCannotRenewLastGoodData() async throws {
+        let t0: Int64 = 1_790_190_047_000
+        let (s, f, c) = service(.success(try fixture()), at: t0 + 5_000)
+        f.httpAge = "8"
+        await s.fetchNow(area: sfoArea)
+        #expect(s.dataMs == t0 - 3_000 && s.lastSuccessfulFetchMs == c.ms)
+        let held = s.aircraft
+        #expect(!held.isEmpty && held.allSatisfy { $0.seenMs <= t0 - 3_000 })
+
+        c.ms = t0 + 15_000
+        f.answer = .success(Data(#"{"ac":null,"total":2}"#.utf8))
+        await s.fetchNow(area: sfoArea)
+        #expect(s.feedErrorCode == "unexpected_reply" && s.feedIssue?.retryAtMs == t0 + 35_000)
+        #expect(s.aircraft == held && s.dataMs == t0 - 3_000)
+
+        f.answer = .success(try fixture())
+        f.httpAge = nil
+        c.ms = t0 + 35_000
+        await s.fetchNow(area: sfoArea)
+        #expect(s.feedErrorCode == "stale_reply" && s.dataStatus(nowMs: c.ms) == .stale)
+        #expect(s.lastSuccessfulFetchMs == t0 + 5_000 && s.aircraft == held)
+
+        f.answer = .success(Data(#"{"ac":[],"total":0}"#.utf8))
+        c.ms = t0 + 50_000
+        await s.fetchNow(area: sfoArea)
+        #expect(s.feedIssue == nil && s.dataStatus(nowMs: c.ms) == .empty)
+        #expect(s.lastSuccessfulFetchMs == c.ms && s.dataMs == c.ms)
+
+        f.answer = .success(Data(#"{"ac":[{"hex":"abc123"}],"total":1}"#.utf8))
+        c.ms = t0 + 60_000
+        await s.fetchNow(area: sfoArea)
+        #expect(s.dataStatus(nowMs: c.ms) == .noPositions)
     }
 
     @MainActor @Test func noPositionFetchesNothing() {

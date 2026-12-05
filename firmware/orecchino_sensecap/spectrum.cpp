@@ -325,8 +325,11 @@ static void draw(Arduino_Canvas* cv) {
   cv->setCursor(244, 8);
   cv->print("CLR PK");
 
+  cv->setTextColor(C_PEAK);
+  cv->setCursor(350, 4);
+  cv->print("REMOTE ID PAUSED");
   cv->setTextColor(C_MUTED);
-  cv->setCursor(464 - 19 * 6, 8);
+  cv->setCursor(350, 16);
   cv->print("press btn to exit");
 
   // ---- 2.4 GHz pane

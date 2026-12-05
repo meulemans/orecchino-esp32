@@ -4,11 +4,16 @@ Deze Windows-port is gebaseerd op de macOS-app van Isaac Bentley. De app toont R
 
 ## Starten
 
-1. Pak `Orecchino-volledig-project-Windows-x64.zip` uit op een Windows 10- of Windows 11-pc met een 64-bits Intel- of AMD-processor. Bouw de app via **Zelf bouwen** als je een GitHub-checkout gebruikt.
-2. Open `app-windows/Orecchino.exe`. Installeer de **Evergreen Runtime** als de app om Microsoft Edge WebView2 vraagt. [WebView2 downloaden bij Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/)
+1. Download en pak de Windows x64-ZIP of de volledige project-ZIP uit op een Windows 10- of Windows 11-pc met een 64-bits Intel- of AMD-processor. Bouw de app via **Zelf bouwen** als je een GitHub-checkout gebruikt. [GitHub Releases](https://github.com/meulemans/orecchino-esp32/releases)
+2. Open `Orecchino.exe`. In de volledige project-ZIP staat het bestand onder `app-windows`. Installeer de **Evergreen Runtime** als de app om Microsoft Edge WebView2 vraagt. [WebView2 downloaden bij Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/)
 3. Sluit de ESP32-ontvanger aan met een USB-datakabel. De verbindingsstatus geeft aan wanneer gegevens binnenkomen.
 
 Gebruik **Instellingen → USB-ontvanger** om zo nodig zelf een COM-poort te kiezen. Je vindt het COM-nummer in Windows Apparaatbeheer onder **Poorten (COM & LPT)**. Sluit een eventuele seriële monitor voordat je de poort opent. Als Windows geen COM-poort toont, controleer de USB-datakabel en de eventuele USB-seriële driver van je bord.
+
+Open **Instellingen → Lokale status** om de laatste berichten van de
+ontvanger, de ingestelde locatie en de status van ADS-B en Droneguide te
+controleren. Bij een gepauzeerde SenseCAP-ontvanger kan je de
+spectrummodus op het bord afsluiten om Remote ID te hervatten.
 
 ## Functies
 

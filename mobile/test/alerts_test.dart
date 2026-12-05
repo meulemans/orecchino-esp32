@@ -298,7 +298,7 @@ void main() {
     test('an answer maps onto the traffic wire format', () {
       final body = jsonEncode({
         'now': 1790000000000,
-        'total': 3,
+        'total': 4,
         'ac': [
           {
             'hex': 'A1B2C3',

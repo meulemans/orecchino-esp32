@@ -169,6 +169,7 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+  tile_store_tick(now);
 
   if (g_mode == UI_MODE_TX) {
     // Read the host lines here, before tx_tick: JSON commands (set_time,

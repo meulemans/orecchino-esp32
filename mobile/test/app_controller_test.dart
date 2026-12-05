@@ -75,6 +75,23 @@ void main() {
     expect(p.lines.map((l) => (jsonDecode(l) as Map<String, dynamic>)['cmd']).toList(), ['set_time', 'set_home']);
   });
 
+  test('receiver status follows heartbeats and clears on disconnect', () async {
+    final peer = t.peers['A'] = FakePeer('A');
+    await app.pair('A', 'Orecchino');
+    peer.notify('{"type":"hb","up":1000,"rid_paused":true}\n');
+    await settle();
+    expect(app.receiverRidPaused, isTrue);
+    expect(app.lastReceiverMessageMs, isNotNull);
+
+    peer.notify('{"type":"hb","up":2000,"rid_paused":false}\n');
+    await settle();
+    expect(app.receiverRidPaused, isFalse);
+
+    await app.disconnect();
+    expect(app.receiverRidPaused, isNull);
+    expect(app.lastReceiverMessageMs, isNull);
+  });
+
   test('history resumes from the stored cursor on the next connection', () async {
     final p = t.peers['A'] = FakePeer('A');
     await app.pair('A', 'Orecchino');

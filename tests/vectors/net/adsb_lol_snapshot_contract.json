@@ -1,0 +1,30 @@
+{
+  "receivedMs": 1790000000000,
+  "cases": [
+    {
+      "name": "count raw rows before filtering stale or missing positions",
+      "body": {
+        "ac": [
+          {"hex": "A12345", "lat": 50.85, "lon": 4.35, "seen_pos": 1.25, "seen": 0.1},
+          {"hex": "A12346", "lat": 50.90, "lon": 4.40, "seen": 2, "alt_baro": "ground"},
+          {"hex": "A12347", "lat": 50.90, "lon": 4.40, "seen_pos": 61},
+          {"hex": "A12348", "seen": 0.2}
+        ],
+        "total": 4,
+        "now": 1790000000000
+      },
+      "ids": ["a12345", "a12346"],
+      "agesMs": [1250, 2000]
+    },
+    {"name": "explicit empty array without a count", "body": {"ac": []}, "ids": [], "agesMs": []},
+    {"name": "explicit zero with null array", "body": {"total": 0, "ac": null}, "ids": [], "agesMs": []},
+    {"name": "legacy empty with a timestamp", "body": {"now": 1790000000000}, "ids": [], "agesMs": []},
+    {"name": "missing count and timestamp", "body": {}, "reject": true},
+    {"name": "nonempty count without an array", "body": {"total": 1}, "reject": true},
+    {"name": "truncated array", "body": {"total": 1, "ac": []}, "reject": true},
+    {"name": "object in place of array", "body": {"total": 0, "ac": {}}, "reject": true},
+    {"name": "boolean count", "body": {"total": true, "ac": []}, "reject": true},
+    {"name": "fractional count", "body": {"total": 0.5, "ac": []}, "reject": true},
+    {"name": "invalid timestamp", "body": {"now": "1790000000000", "ac": []}, "reject": true}
+  ]
+}

@@ -228,6 +228,8 @@ class AppController extends ChangeNotifier {
   bool _disposed = false;
   bool _pairing = false; // the current connect was the person's "Pair"
   String? _pinnedId; // the connected detector, once verified and pinned
+  int? _lastReceiverMessageMs;
+  bool? _receiverRidPaused;
   String? _adsbError;
   int _adsbLastMs = -1 << 40; // the last ADS-B attempt
   int _adsbFailures = 0; // consecutive failed fetches (the backoff)
@@ -548,6 +550,8 @@ class AppController extends ChangeNotifier {
   bool get detectorReady => settings.demo ? sim.isReady : (ble.isReady && _pinnedId != null);
   String? get connectedDetectorId => settings.demo ? 'simulated' : _pinnedId;
   DeviceInfoMessage? get detectorInfo => settings.demo ? SimulatedDetector.info : ble.info;
+  int? get lastReceiverMessageMs => !settings.demo && detectorReady ? _lastReceiverMessageMs : null;
+  bool? get receiverRidPaused => !settings.demo && detectorReady ? _receiverRidPaused : null;
   String? get adsbError => _adsbError;
   DateTime? get adsbRetryAt => !settings.demo && _adsbRetryAtMs > nowMs()
       ? DateTime.fromMillisecondsSinceEpoch(_adsbRetryAtMs)
@@ -732,14 +736,21 @@ class AppController extends ChangeNotifier {
 
   void _bindLink() {
     _msgSub?.cancel();
+    _lastReceiverMessageMs = null;
+    _receiverRidPaused = null;
     _msgSub = link.messages.listen(_onMessage);
   }
 
   void _onMessage(HostMessage msg) {
+    final now = nowMs();
+    if (!settings.demo && ble.isReady) {
+      _lastReceiverMessageMs = now;
+      if (msg is HeartbeatMessage) _receiverRidPaused = msg.ridPaused;
+    }
     // Sync first, in order (the engine queues and awaits each record).
     unawaited(sync.handleMessage(msg).catchError((Object e) => debugPrint('sync: $e')));
     if (msg is RidMessage) {
-      _ingestDrone(msg, nowMs(), detector: detectorShort);
+      _ingestDrone(msg, now, detector: detectorShort);
     } else if (msg is NetStatusMessage && msg.map != null && msg.map!.isNotEmpty) {
       mapPlan = msg.map;
     } else if (msg is LogClearedMessage) {
@@ -898,6 +909,10 @@ class AppController extends ChangeNotifier {
 
   void _onBleChanged() {
     if (settings.demo) return;
+    if (!ble.isReady) {
+      _lastReceiverMessageMs = null;
+      _receiverRidPaused = null;
+    }
     if (ble.state != BleLinkState.ready && _pinnedId != null) {
       // The link dropped (or was replaced): stop what needed it.
       _pinnedId = null;

@@ -31,9 +31,14 @@ type airspaceView struct {
 	TFRRevision    uint64            `json:"tfrRevision"`
 	Zones          *[]tfrZone        `json:"zones,omitempty"`
 	TrackTFRs      map[string]string `json:"trackTfrs"`
-	TrafficStatus  string            `json:"trafficStatus"`
-	TrafficState   string            `json:"trafficState"`
-	TrafficAge     *float64          `json:"trafficAgeSec,omitempty"`
+	TrafficStatus      string            `json:"trafficStatus"`
+	TrafficState       string            `json:"trafficState"`
+	TrafficDataState   string            `json:"trafficDataState"`
+	TrafficAge         *float64          `json:"trafficAgeSec,omitempty"`
+	TrafficLastSuccess *time.Time        `json:"trafficLastSuccessAt,omitempty"`
+	TrafficError       string            `json:"trafficError,omitempty"`
+	TrafficErrorCode   string            `json:"trafficErrorCode,omitempty"`
+	TrafficRetryAt     *time.Time        `json:"trafficRetryAt,omitempty"`
 	TrafficEnabled bool              `json:"trafficEnabled"`
 	RadiusKm       float64           `json:"radiusKm"`
 	Source         string            `json:"source"`
@@ -58,7 +63,7 @@ func registerAirspace(mux *http.ServeMux, receiver *Receiver, location func() *G
 		settings: airspaceSettings{Enabled: true, RadiusKm: 10, Source: defaultTrafficSource},
 		view: airspaceView{
 			TFRStatus: "TFR …", TFRState: "loading",
-			TrafficStatus: "Waiting for a position", TrafficState: "position",
+			TrafficStatus: "Waiting for a position", TrafficState: "position", TrafficDataState: "none",
 			TrackTFRs: map[string]string{}, Alerts: []airAlert{},
 		},
 		refreshTFR:  make(chan struct{}, 1),
@@ -253,7 +258,7 @@ func (service *airspaceService) runTFRRefresh(ctx context.Context) {
 }
 
 type airFetchResult struct {
-	Aircraft   []airAircraft
+	Reply      airADSBReply
 	Err        error
 	Area       airArea
 	Source     string
@@ -285,10 +290,13 @@ type airTrafficRun struct {
 	State                airRuleState
 	Aircraft             []airAircraft
 	Received             time.Time
+	LastSuccess          time.Time
+	LastReplyState       string
 	LastAttempt, RetryAt time.Time
 	LastPush, PushedData time.Time
 	Failures             int
 	FetchError           string
+	FetchErrorCode       string
 	FetchID              uint64
 	Inflight             bool
 	CancelFetch          context.CancelFunc
@@ -308,7 +316,7 @@ func (run *airTrafficRun) reset(keepSchedule bool) {
 	next := airTrafficRun{FetchID: run.FetchID, Inflight: run.Inflight}
 	if keepSchedule {
 		next.LastAttempt, next.RetryAt = run.LastAttempt, run.RetryAt
-		next.Failures, next.FetchError = run.Failures, run.FetchError
+		next.Failures, next.FetchError, next.FetchErrorCode = run.Failures, run.FetchError, run.FetchErrorCode
 		next.Demand = run.Demand
 	}
 	*run = next
@@ -345,9 +353,32 @@ func (run *airTrafficRun) backOff(err error, now time.Time) {
 	run.FetchError = err.Error()
 	run.RetryAt = now.Add((10 << min(run.Failures, 4)) * time.Second)
 	var httpError airFetchHTTPError
-	if errors.As(err, &httpError) && httpError.RetryAt.After(run.RetryAt) {
-		run.RetryAt = httpError.RetryAt
+	switch {
+	case errors.As(err, &httpError):
+		run.FetchErrorCode = "http"
+		if httpError.Status == http.StatusTooManyRequests {
+			run.FetchErrorCode = "rate_limit"
+		}
+		if httpError.RetryAt.After(run.RetryAt) {
+			run.RetryAt = httpError.RetryAt
+		}
+	case errors.Is(err, errAirInvalidReply):
+		run.FetchErrorCode = "unexpected_reply"
+	case errors.Is(err, errAirStaleReply):
+		run.FetchErrorCode = "stale_reply"
+	default:
+		run.FetchErrorCode = "network"
 	}
+}
+
+func (run *airTrafficRun) dataState(now time.Time) string {
+	if run.Received.IsZero() {
+		return "none"
+	}
+	if airAge(run.Received, now) > trafficFresh {
+		return "stale"
+	}
+	return run.LastReplyState
 }
 
 func (run *airTrafficRun) accept(result airFetchResult, now time.Time, demand airTrafficDemand, source string) {
@@ -371,12 +402,25 @@ func (run *airTrafficRun) accept(result airFetchResult, now time.Time, demand ai
 		run.backOff(result.Err, now)
 		return
 	}
-	run.FetchError = ""
+	if demand != airNoDemand && result.Reply.AsOf.Before(run.Received) {
+		run.backOff(errAirStaleReply, now)
+		return
+	}
+	run.FetchError, run.FetchErrorCode = "", ""
 	run.Failures = 0
 	run.RetryAt = time.Time{}
 	if demand != airNoDemand {
-		run.Aircraft = airMerge(run.Aircraft, result.Aircraft, result.Area, now)
-		run.Received = now
+		run.Aircraft = airMerge(run.Aircraft, result.Reply.Aircraft, result.Area, now)
+		run.Received = result.Reply.AsOf
+		run.LastSuccess = result.Reply.ReceivedAt
+		switch {
+		case result.Reply.Reported == 0:
+			run.LastReplyState = "empty"
+		case len(result.Reply.Aircraft) == 0:
+			run.LastReplyState = "no_positions"
+		default:
+			run.LastReplyState = "fresh"
+		}
 	}
 }
 
@@ -388,10 +432,10 @@ func (run *airTrafficRun) fetch(ctx context.Context, client *http.Client, result
 	requestContext, cancel := context.WithCancel(ctx)
 	run.CancelFetch = cancel
 	go func() {
-		aircraft, err := airFetch(requestContext, client, template, area)
+		reply, err := airFetch(requestContext, client, template, area)
 		select {
 		case <-ctx.Done():
-		case results <- airFetchResult{Aircraft: aircraft, Err: err, Area: area, Source: template, Generation: id}:
+		case results <- airFetchResult{Reply: reply, Err: err, Area: area, Source: template, Generation: id}:
 		}
 	}()
 }
@@ -581,10 +625,13 @@ func (service *airspaceService) run(ctx context.Context, receiver *Receiver, loc
 		status, code := "Conflict watch off", "off"
 		alerts := []airAlert{}
 		var trafficAge *float64
+		dataState, fetchError, fetchErrorCode := "none", "", ""
+		var lastSuccess, retryAt *time.Time
 		if settings.Enabled {
 			if snapshot.Demo {
 				run.Received = now.Add(-2 * time.Second)
 				run.Aircraft = airDemo(now, drones)
+				run.LastReplyState = "fresh"
 				home = nil
 			} else if run.due(now) {
 				run.fetch(ctx, client, results, settings.Source, *area, now)
@@ -595,6 +642,16 @@ func (service *airspaceService) run(ctx context.Context, receiver *Receiver, loc
 			}
 			if !run.Received.IsZero() {
 				trafficAge = airNumber(airAge(run.Received, now))
+				dataState = run.dataState(now)
+			}
+			if !snapshot.Demo && !run.LastSuccess.IsZero() {
+				at := run.LastSuccess.UTC()
+				lastSuccess = &at
+			}
+			if !snapshot.Demo && run.FetchError != "" {
+				fetchError, fetchErrorCode = run.FetchError, run.FetchErrorCode
+				at := run.nextFetch().UTC()
+				retryAt = &at
 			}
 			switch {
 			case snapshot.Demo:
@@ -606,7 +663,7 @@ func (service *airspaceService) run(ctx context.Context, receiver *Receiver, loc
 				status, code = "Waiting for a position", "position"
 			case demand == airNoDemand:
 				status, code = "Waiting for a drone or a visible map", "idle"
-			case !run.Received.IsZero() && airAge(run.Received, now) > trafficFresh:
+			case dataState == "stale":
 				status, code = airTrafficSummary(alerts, run.Received, now), "stale"
 			case run.FetchError != "":
 				wait := max(0, int(math.Ceil(run.nextFetch().Sub(now).Seconds())))
@@ -637,6 +694,11 @@ func (service *airspaceService) run(ctx context.Context, receiver *Receiver, loc
 			service.view.TrafficState = code
 			service.view.TrafficStatus = status
 			service.view.TrafficAge = trafficAge
+			service.view.TrafficDataState = dataState
+			service.view.TrafficLastSuccess = lastSuccess
+			service.view.TrafficError = fetchError
+			service.view.TrafficErrorCode = fetchErrorCode
+			service.view.TrafficRetryAt = retryAt
 		}
 		if service.view.TFRRevision == revision {
 			service.view.TrackTFRs = trackTFRs

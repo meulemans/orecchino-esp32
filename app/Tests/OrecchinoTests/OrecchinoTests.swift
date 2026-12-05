@@ -299,6 +299,18 @@ private func decode(_ s: String) throws -> RidMessage {
         model.now = Date()
         #expect(model.receiverHealth == .receiving)
         #expect(model.receiverStatusText == "cu.usbmodem1")
+        #expect(model.stats.ridPaused == nil)
+        #expect(model.receiverLastMessage != nil)
+
+        model.ingest(line: #"{"type":"hb","rid_paused":true}"#)
+        model.now = Date()
+        #expect(model.receiverHealth == .paused)
+        #expect(model.receiverStatusText == "cu.usbmodem1 · Remote ID paused")
+
+        model.ingest(line: #"{"type":"hb","rid_paused":false}"#)
+        model.now = Date()
+        #expect(model.receiverHealth == .receiving)
+        #expect(model.stats.ridPaused == false)
 
         model.now = model.now.addingTimeInterval(AppModel.heartbeatTimeout + 4)
         #expect(model.receiverHealth == .stalled)

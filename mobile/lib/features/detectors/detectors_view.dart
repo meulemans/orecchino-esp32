@@ -22,6 +22,7 @@ import '../../ui/theme/theme.dart';
 import '../droneguide/droneguide_widgets.dart';
 import '../history/clear_history_sheet.dart';
 import '../live/live_map.dart' show MapTileSource;
+import 'local_status.dart';
 import 'wifi_setup_sheet.dart';
 
 IconData _capIcon(String cap) => switch (cap) {
@@ -97,6 +98,8 @@ class _DetectorsViewState extends State<DetectorsView> {
                   // Stretched: the Theme and Power blocks line up with the
                   // rows on a wide screen instead of floating in the middle.
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    LocalStatusTile(app: app),
+                    _divider(),
                     _phoneRx(),
                     _divider(),
                     _power(),

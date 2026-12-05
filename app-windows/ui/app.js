@@ -685,21 +685,39 @@
   }
 
   function translateTraffic() {
-    const status = airspace.trafficStatus;
-    if (airspace.trafficState === "idle") return "Wacht op een drone of een actieve kaart";
-    if (airspace.trafficState === "loading") return "Wacht op ADS-B-gegevens";
-    if (airspace.trafficState === "ready") {
-      const age = airspace.trafficAgeSec;
-      return Number.isFinite(age) ? "Verkeersbewaking actief · data " + metric(age, "s", integer) + " oud" : "Verkeersbewaking actief";
+    const state = airspace.trafficState;
+    const dataState = airspace.trafficDataState;
+    const errors = {
+      unexpected_reply: "Onverwacht antwoord van de ADS-B-bron",
+      stale_reply: "De ADS-B-bron gaf een verouderd antwoord",
+      rate_limit: "ADS-B-aanvraaglimiet bereikt",
+      http: "ADS-B-verzoek mislukt",
+      network: "Geen verbinding met de ADS-B-bron",
+    };
+    const failure = errors[airspace.trafficErrorCode];
+    const statuses = {
+      off: "Verkeersbewaking uit",
+      simulation: "Gesimuleerde verkeersgegevens",
+      position: "Wacht op een ontvanger- of dronepositie",
+      idle: "Wacht op een drone of een actieve kaart",
+      loading: "Wacht op ADS-B-gegevens",
+      ready: "Verkeersbewaking actief",
+      stale: "Verkeersgegevens verouderd",
+      error: failure || "ADS-B-gegevens ophalen mislukt",
+    };
+    const parts = [statuses[state] || airspace.trafficStatus || "Verkeersbewaking laden…"];
+    if (state === "off" || state === "simulation") return parts[0];
+    if (state !== "stale" && dataState === "stale") parts.push("Verkeersgegevens verouderd");
+    if (state === "ready" && dataState === "empty") parts.push("De bron meldt geen contacten in het opgevraagde gebied");
+    if (state === "ready" && dataState === "no_positions") parts.push("De bron meldt geen bruikbare posities");
+    if (Number.isFinite(airspace.trafficAgeSec)) {
+      parts.push("data " + metric(airspace.trafficAgeSec, "s", integer) + " oud");
     }
-    if (!status) return "Verkeersbewaking laden…";
-    const lower = status.toLowerCase();
-    if (lower.includes("simulat")) return "Gesimuleerde verkeersgegevens";
-    if (lower.includes("off")) return "Verkeersbewaking uit";
-    if (lower.includes("position")) return "Wacht op een ontvanger- of dronepositie";
-    if (lower.includes("stale")) return "VERKEERSGEGEVENS VEROUDERD";
-    if (lower.includes("fetch") && (lower.includes("fail") || lower.includes("error"))) return "ADS-B-gegevens ophalen mislukt";
-    return status;
+    if (state !== "error" && failure) parts.push(failure);
+    if (airspace.trafficErrorCode === "http" && airspace.trafficError) parts.push(airspace.trafficError);
+    const retryAt = Date.parse(airspace.trafficRetryAt);
+    if (retryAt > Date.now()) parts.push("Opnieuw vanaf " + datetime.format(retryAt));
+    return parts.join(" · ");
   }
 
   function renderAirspace() {
@@ -861,6 +879,70 @@
     }
   }
 
+  function renderLocalStatus(results = []) {
+    const show = (name, lines) => {
+      const output = $("local-status-" + name);
+      const summary = lines.filter(Boolean).join("\n");
+      if (output.textContent !== summary) output.textContent = summary;
+    };
+    const receiver = state.receiver;
+    const receiverLabel = (receiverLabels[receiver.status] || receiverLabels.disconnected)[0];
+    const receiverDetails = [[receiverLabel, receiver.port].filter(Boolean).join(" · ")];
+    if (receiver.demo) receiverDetails.push("Simulatie aan");
+    const received = Date.parse(receiver.lastMessageAt);
+    if (Number.isFinite(received)) {
+      const age = Math.max(0, Math.floor((Date.now() - received) / 1000));
+      receiverDetails.push(`Laatste bericht ${integer.format(age)} s geleden`);
+      const paused = receiver.stats?.ridPaused;
+      if (receiver.status === "stalled" && typeof paused === "boolean") {
+        receiverDetails.push(paused ? "Laatste RID-status · gepauzeerd" : "Laatste RID-status · actief");
+      } else {
+        receiverDetails.push(paused === true ? "Remote ID-ontvangst gepauzeerd" :
+          paused === false ? "Remote ID-ontvangst actief" : "Pauzestatus Remote ID onbekend");
+      }
+    } else if (receiver.port) {
+      receiverDetails.push("Nog geen bericht ontvangen");
+    }
+    if (receiver.error) receiverDetails.push(receiver.error);
+    const receiverUnavailable = results[0]?.status === "rejected";
+    show("receiver", receiverUnavailable ? ["Ontvangerstatus niet beschikbaar"] : receiverDetails);
+    show("location", [receiverUnavailable ? "Locatiestatus niet beschikbaar" :
+      location() ? "Handmatige ontvangerlocatie ingesteld" : "Geen handmatige ontvangerlocatie ingesteld"]);
+
+    const trafficDetails = [translateTraffic()];
+    if (airspace.trafficEnabled && airspace.trafficState !== "simulation") {
+      const lastSuccess = Date.parse(airspace.trafficLastSuccessAt);
+      if (Number.isFinite(lastSuccess)) {
+        trafficDetails.push(`Laatste geldige antwoord · ${datetime.format(lastSuccess)}`);
+        if (airspace.trafficState !== "ready" && airspace.trafficDataState === "empty") {
+          trafficDetails.push("Geen contacten in het laatst opgevraagde gebied");
+        }
+        if (airspace.trafficState !== "ready" && airspace.trafficDataState === "no_positions") {
+          trafficDetails.push("Geen bruikbare posities in het laatste geldige antwoord");
+        }
+      } else if (airspace.trafficDataState === "none") {
+        trafficDetails.push("Nog geen geldige verkeersgegevens ontvangen");
+      }
+    }
+    show("traffic", results[1]?.status === "rejected" ? ["Verkeersstatus niet beschikbaar"] : trafficDetails);
+
+    const droneguideDetails = [];
+    if (droneguide.state === "loading") droneguideDetails.push("Droneguide laden…");
+    if (droneguide.error) droneguideDetails.push(droneguide.error);
+    if (droneguide.updatedAt) {
+      const label = droneguide.sourceType === "live" ? "Laatst opgehaald" : "Geïmporteerd";
+      droneguideDetails.push(`${label} · ${droneguideDate(droneguide.updatedAt)}`);
+      if (droneguide.stale) droneguideDetails.push("Activiteitsopname verouderd");
+      const unknown = droneguide.unknownActivityCount;
+      if (unknown > 0) {
+        droneguideDetails.push(`Activiteit onbekend bij ${integer.format(unknown)} ${unknown === 1 ? "zone" : "zones"}`);
+      }
+    } else if (droneguide.state !== "loading") {
+      droneguideDetails.push("Nog geen geozones ontvangen");
+    }
+    show("droneguide", results[2]?.status === "rejected" ? ["Droneguide-status niet beschikbaar"] : droneguideDetails);
+  }
+
   function showSettings(section) {
     setInputs("location", location());
     $("traffic-enabled").checked = Boolean(airspace.trafficEnabled);
@@ -999,6 +1081,11 @@
   $("receiver-control").addEventListener("click", () => showSettings("receiver"));
   $("empty-connect").addEventListener("click", () => showSettings("receiver"));
   $("settings-close").addEventListener("click", () => $("settings-dialog").close());
+  $("local-status-open").addEventListener("click", () => {
+    renderLocalStatus();
+    $("local-status-dialog").showModal();
+  });
+  $("local-status-close").addEventListener("click", () => $("local-status-dialog").close());
   $("license-close").addEventListener("click", () => $("license-dialog").close());
   $("license-open").addEventListener("click", async () => {
     const license = $("license-text");
@@ -1234,6 +1321,7 @@
     if (results[1].status === "rejected") $("traffic-status").textContent = "Verkeersgegevens niet beschikbaar";
     if (results[2].status === "rejected") $("droneguide-status").textContent = "Droneguide-gegevens konden niet worden geladen.";
     if ($("settings-dialog").open) loadAtak();
+    if ($("local-status-dialog").open) renderLocalStatus(results);
     if (activeTab === "tiles" && $("tiles-plan").getAttribute("aria-busy") !== "true") loadTiles();
     window.setTimeout(refresh, 1000);
   }

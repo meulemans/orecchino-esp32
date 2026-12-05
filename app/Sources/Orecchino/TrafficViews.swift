@@ -259,17 +259,17 @@ struct TrafficStatusPill: View {
 
     var body: some View {
         let r = model.traffic.result
-        let status = model.traffic.status
         let problem: String? = {
-            switch status {
-            case .noPosition:
-                return "no position to look around"
-            case .failed(let why, let retry):
-                let s = max(0, Int((retry - TrafficRules.nowMs(model.now) + 999) / 1000))
-                return "ADS-B fetch failed (\(why)), retry in \(s) s"
-            default:
-                return nil
+            if let issue = model.traffic.feedIssue, !model.demoMode {
+                let retry = Date(timeIntervalSince1970: Double(issue.retryAtMs) / 1000)
+                let seconds = Int(ceil(retry.timeIntervalSince(model.now)))
+                if seconds > 60 {
+                    return "\(issue.message), retry after \(retry.formatted(date: .abbreviated, time: .shortened))"
+                }
+                if seconds > 0 { return "\(issue.message), retry in \(seconds) s" }
+                return issue.message
             }
+            return model.traffic.status == .noPosition ? "no position to look around" : nil
         }()
         let warn = r.stale || problem != nil
         HStack(spacing: 6) {

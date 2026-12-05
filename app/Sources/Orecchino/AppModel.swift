@@ -171,6 +171,8 @@ enum ReceiverHealth: Equatable {
     case waitingForData
     /// Heartbeats are arriving on time.
     case receiving
+    /// Heartbeats are arriving, but the receiver paused detection.
+    case paused
     /// A port is open but the heartbeat is overdue.
     case stalled
 
@@ -180,6 +182,7 @@ enum ReceiverHealth: Equatable {
         case .searching:      return "no receiver"
         case .waitingForData: return "waiting for data"
         case .receiving:      return "receiving"
+        case .paused:         return "Remote ID paused"
         case .stalled:        return "no heartbeat"
         }
     }
@@ -189,6 +192,7 @@ enum ReceiverHealth: Equatable {
         case .searching:      return "No receiver"
         case .waitingForData: return "Port open, waiting for data"
         case .receiving:      return "Listening for Remote ID"
+        case .paused:         return "Remote ID detection paused"
         case .stalled:        return "Receiver went quiet"
         }
     }
@@ -202,6 +206,8 @@ enum ReceiverHealth: Equatable {
                 + "Auto-detect moves to the next port after a few seconds of silence."
         case .receiving:
             return "The receiver is streaming; no aircraft have been heard yet."
+        case .paused:
+            return "The receiver is connected but has paused Remote ID detection. Close the spectrum analyzer on the receiver to resume."
         case .stalled:
             return "The port is open but heartbeats stopped. The app reopens the port "
                 + "after 15 s of silence; if that does not help, reconnect the USB cable."
@@ -219,6 +225,7 @@ struct FeedStats {
     var bleOk = false
     var bleExt = false
     var lastHeartbeat: Date?
+    var ridPaused: Bool?
     var firmware: String?
     /// From the boot line (FW_BOARD) and whether its Wi-Fi sniffer started.
     var board: String?
@@ -305,6 +312,7 @@ final class AppModel {
     /// Capabilities the receiver reported ("caps" on its boot or heartbeat
     /// line); nil until it says. Reset when the port changes.
     var receiverCaps: Set<String>?
+    @ObservationIgnored private(set) var receiverLastMessage: Date?
     /// Bumped by focus(on:) for the map to fit.
     var mapFocus: MapFocus?
     var selectedTraffic: String? {
@@ -375,22 +383,23 @@ final class AppModel {
         t.range(from: location.current)
     }
 
-    nonisolated static func receiverHealth(serial: SerialStatus, lastHeartbeat: Date?,
+    nonisolated static func receiverHealth(serial: SerialStatus, lastHeartbeat: Date?, ridPaused: Bool? = nil,
                                            now: Date) -> ReceiverHealth {
         guard serial.isConnected else { return .searching }
         guard let hb = lastHeartbeat else { return .waitingForData }
-        return now.timeIntervalSince(hb) < heartbeatTimeout ? .receiving : .stalled
+        guard now.timeIntervalSince(hb) < heartbeatTimeout else { return .stalled }
+        return ridPaused == true ? .paused : .receiving
     }
     var receiverHealth: ReceiverHealth {
         Self.receiverHealth(serial: serialStatus, lastHeartbeat: stats.lastHeartbeat,
-                            now: now)
+                            ridPaused: stats.ridPaused, now: now)
     }
     /// Toolbar wording: the port when it is healthy, port + problem otherwise.
     var receiverStatusText: String {
         switch receiverHealth {
         case .searching, .receiving:
             return serialStatus.label
-        case .waitingForData, .stalled:
+        case .waitingForData, .paused, .stalled:
             return "\(serialStatus.label) · \(receiverHealth.label)"
         }
     }
@@ -433,9 +442,12 @@ final class AppModel {
                     // for the new one.
                     if st != self.serialStatus {
                         self.stats.lastHeartbeat = nil
+                        self.receiverLastMessage = nil
+                        self.stats.ridPaused = nil
                         // Another port may be another receiver: learn it afresh.
                         self.receiverCaps = nil
                         self.stats.board = nil
+                        self.stats.firmware = nil
                         self.deviceLog.forgetCursor()
                         self.traffic.resetPush()
                     }
@@ -687,12 +699,14 @@ final class AppModel {
     }
 
     func ingest(_ msg: RidMessage, demo: Bool = false) {
+        if !demo { receiverLastMessage = Date() }
         switch msg.type {
         case "hb":
             stats.uptimeMs = msg.up ?? stats.uptimeMs
             stats.wifiFrames = msg.wifi_frames ?? stats.wifiFrames
             stats.bleAdvs = msg.ble_advs ?? stats.bleAdvs
             stats.ridCount = msg.rid ?? stats.ridCount
+            stats.ridPaused = msg.rid_paused
             stats.dropped = msg.dropped ?? stats.dropped
             stats.channel = msg.ch ?? stats.channel
             stats.bleOk = msg.ble ?? stats.bleOk
@@ -711,6 +725,7 @@ final class AppModel {
                 for line in Self.tfrLines(zones: tfr.zones, reference: ref) { sendLine(line) }
             }
         case "boot":
+            stats.ridPaused = nil
             stats.firmware = "\(msg.fw ?? "?") \(msg.ver ?? "")"
             stats.board = msg.board
             stats.bootWifi = msg.wifi

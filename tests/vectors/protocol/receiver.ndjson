@@ -1,0 +1,6 @@
+{"type":"hb","up":1000,"wifi_frames":12,"ble_advs":15,"rid":0,"dropped":0,"ch":6,"ble":true}
+{"type":"hb","up":2000,"wifi_frames":18,"ble_advs":24,"rid":1,"dropped":0,"ch":6,"ble":true,"ble_ext":true,"caps":["log","log_since"],"ble_drop":3,"ble_rx_drop":1,"usb_drop":12,"rx_stack":1600,"rid_paused":true}
+{"type":"hb","up":3000,"wifi_frames":30,"ble_advs":45,"rid":1,"dropped":0,"ch":6,"ble":true,"ble_ext":true,"caps":["log","log_since"],"rid_paused":false}
+{"type":"log","seq":7,"i":7,"active":false,"uas":"SYNTHETIC-01","mac":"02:00:00:00:00:01","first":1790000000,"last":1790000030,"dur":30,"srcs":1,"fmts":1,"ua_type":2,"lat":50.85,"lon":4.35,"msgs":12,"future_note":"Échantillon"}
+{"type":"log_done","n":1,"live":0,"total":8,"clock":true,"next":8,"oldest":7,"log_id":41}
+{"type":"log_cleared","log_id":42}

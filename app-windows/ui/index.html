@@ -128,6 +128,7 @@
           </div>
         </form>
         <p id="port-message" class="notice" role="status" hidden></p>
+        <button id="local-status-open" class="button" type="button" aria-haspopup="dialog">Lokale status</button>
       </section>
       <section id="atak-settings" aria-labelledby="atak-heading">
         <h3 id="atak-heading">ATAK-uitvoer</h3>
@@ -205,6 +206,15 @@
         <p>Windows-versie gebaseerd op Orecchino van Isaac Bentley. Vrije software onder de GNU GPL versie 3, zonder garantie.</p>
         <button id="license-open" class="button subtle" type="button">Licentie lezen</button>
       </section>
+    </div>
+  </dialog>
+  <dialog id="local-status-dialog" aria-labelledby="local-status-heading">
+    <div class="dialog-head"><h2 id="local-status-heading">Lokale status</h2><button id="local-status-close" class="button icon" type="button" aria-label="Sluiten">×</button></div>
+    <div class="dialog-body">
+      <section><h3>USB-ontvanger</h3><p id="local-status-receiver"></p></section>
+      <section><h3>Locatie</h3><p id="local-status-location"></p></section>
+      <section><h3>ADS-B</h3><p id="local-status-traffic"></p></section>
+      <section><h3>Droneguide</h3><p id="local-status-droneguide"></p></section>
     </div>
   </dialog>
   <dialog id="license-dialog" aria-labelledby="license-heading">

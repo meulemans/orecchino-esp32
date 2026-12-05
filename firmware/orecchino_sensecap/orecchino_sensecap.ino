@@ -97,6 +97,7 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+  tile_store_tick(now);
 
   // Spectrum view: the core stops hopping while paused, so sweep ch 1-13
   // evenly here. 110 ms dwell: just past the ~102 ms AP beacon interval,

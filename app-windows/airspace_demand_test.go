@@ -117,8 +117,8 @@ func TestAirTrafficDoesNotPublishIdleResponse(t *testing.T) {
 	oldData := at.Add(-5 * time.Second)
 	run := airTrafficRun{Received: oldData, LastAttempt: at, Inflight: true, FetchID: 1}
 	run.accept(airFetchResult{
-		Aircraft: []airAircraft{{ID: "a1b2c3", Point: area.Center, Seen: at}},
-		Area:     area, Generation: 1,
+		Reply: airADSBReply{Aircraft: []airAircraft{{ID: "a1b2c3", Point: area.Center, Seen: at}}, AsOf: at},
+		Area:  area, Generation: 1,
 	}, at, airNoDemand, "")
 	if run.Inflight || run.Received != oldData || len(run.Aircraft) != 0 {
 		t.Fatalf("idle response changed cached traffic: %+v", run)

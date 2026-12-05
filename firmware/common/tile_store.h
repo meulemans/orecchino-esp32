@@ -3,13 +3,12 @@
 // Orecchino.app pushes raster tiles (Esri World Dark Gray JPEGs now; the
 // SenseCAP's bundled pack is CARTO PNGs) over the same serial line the JSON
 // feed uses: base64 chunks in JSON lines, acked one at a time, CRC32 per
-// file, writes confined to /tiles on LittleFS. The store manages its own
+// file. Installed tiles are confined to /tiles on LittleFS. The store manages its own
 // space — when a write needs room it drops the least valuable tile (highest
 // zoom first, then farthest from where the map is looking) and the renderer
 // tolerates the hole. Header-only; the sketch's rx_hook_host_line() hands
 // "fs_*" commands to tile_store_host_line(), which answers the host that
-// sent them (USB or BLE). Paths are checked by tile_path.h: nothing is
-// written or removed outside /tiles.
+// sent them (USB or BLE). Paths provided by a host are checked by tile_path.h.
 #pragma once
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -27,13 +26,29 @@ static File     s_ts_file;
 static uint32_t s_ts_crc = 0;
 static uint32_t s_ts_last_ms = 0;
 static uint32_t s_ts_files_done = 0;
+static uint32_t s_ts_size = 0;
 static uint32_t s_ts_left = 0;          // bytes the open file may still take
+static uint32_t s_ts_upload_ms = 0;
+static HostSrc  s_ts_owner = SRC_SERIAL;
+static char     s_ts_path[TILE_PATH_MAX];
+// Keep staging out of fs_ls, tile lookup and eviction. The Wi-Fi downloader
+// uses its own staging file and does not share the USB/BLE upload state.
+static constexpr char TILE_UPLOAD_TMP[] = "/orecchino-tile.part";
+static constexpr uint32_t TILE_UPLOAD_IDLE_MS = 15000;
+
+static inline void ts_discard_upload() {
+  if (s_ts_file) s_ts_file.close();
+  if (LittleFS.exists(TILE_UPLOAD_TMP)) LittleFS.remove(TILE_UPLOAD_TMP);
+}
 
 static inline void tile_store_begin(TileCenterFn center) {
   // Format-on-fail: a virgin device self-provisions — the app's tile sync
   // fills an empty filesystem, no esptool image needed.
-  LittleFS.begin(true, "/littlefs", 10, "littlefs");
+  if (LittleFS.begin(true, "/littlefs", 10, "littlefs")) ts_discard_upload();
   s_ts_center_fn = center;
+}
+static inline void tile_store_tick(uint32_t now) {
+  if (s_ts_file && now - s_ts_upload_ms >= TILE_UPLOAD_IDLE_MS) ts_discard_upload();
 }
 /// True while a sync is in progress (a map should show progress, not a
 /// half-written frame).
@@ -73,7 +88,7 @@ static inline void ts_remove_pruned(const char* victim) {
 /// collects the TS_VICTIMS worst, so a big file does not cost a walk per
 /// tile removed. False when the store has nothing left to drop.
 #define TS_VICTIMS 8
-static inline bool ts_evict(uint64_t needed) {
+static inline bool ts_evict(uint64_t needed, const char* keep) {
   while (LittleFS.totalBytes() - LittleFS.usedBytes() < needed) {
     double clat, clon;
     bool has_center = s_ts_center_fn && s_ts_center_fn(&clat, &clon);
@@ -103,6 +118,11 @@ static inline bool ts_evict(uint64_t needed) {
           }
           // Keep the TS_VICTIMS highest scores, sorted high to low.
           if (nv == TS_VICTIMS && score <= score_of[nv - 1]) continue;
+          char path[TILE_PATH_MAX];
+          const char* p = f.path();
+          if (p && p[0] == '/') snprintf(path, sizeof(path), "%s", p);
+          else snprintf(path, sizeof(path), "/tiles/%d/%ld/%s", z, x, f.name());
+          if (!strcmp(path, keep)) continue;   // keep the tile being replaced until commit
           int k = nv < TS_VICTIMS ? nv++ : TS_VICTIMS - 1;
           while (k > 0 && score_of[k - 1] < score) {
             score_of[k] = score_of[k - 1];
@@ -110,13 +130,7 @@ static inline bool ts_evict(uint64_t needed) {
             k--;
           }
           score_of[k] = score;
-          const char* p = f.path();
-          if (p && p[0] == '/') {
-            strncpy(victim[k], p, TILE_PATH_MAX - 1);
-            victim[k][TILE_PATH_MAX - 1] = 0;
-          } else {
-            snprintf(victim[k], TILE_PATH_MAX, "/tiles/%d/%ld/%s", z, x, f.name());
-          }
+          strcpy(victim[k], path);
         }
       }
     }
@@ -145,7 +159,13 @@ static inline bool ts_field_u32(const char* line, const char* key, uint32_t* out
   snprintf(pat, sizeof(pat), "\"%s\":", key);
   const char* p = strstr(line, pat);
   if (!p) return false;
-  *out = strtoul(p + strlen(pat), nullptr, 10);
+  p += strlen(pat);
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p < '0' || *p > '9') return false;
+  char* end;
+  const unsigned long long value = strtoull(p, &end, 10);
+  if (value > UINT32_MAX || (*end && !strchr(",} \r\n\t", *end))) return false;
+  *out = (uint32_t)value;
   return true;
 }
 static inline void ts_mkdirs(const char* path) {
@@ -281,6 +301,11 @@ bool rx_get_home(double* lat, double* lon);
 static inline bool tile_store_host_line(const char* cmd, char* line, uint32_t now, HostSrc src) {
   if (strncmp(cmd, "fs_", 3) != 0) return false;
   s_ts_last_ms = now;
+  if (s_ts_file && src != s_ts_owner &&
+      (!strcmp(cmd, "fs_begin") || !strcmp(cmd, "fs_data") || !strcmp(cmd, "fs_end"))) {
+    host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"busy\"}\n");
+    return true;
+  }
   if (!strcmp(cmd, "fs_ls")) {
     uint32_t n = 0;
     File root = LittleFS.open("/tiles");
@@ -292,16 +317,6 @@ static inline bool tile_store_host_line(const char* cmd, char* line, uint32_t no
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"bad path\"}\n");
       return true;
     }
-    if (s_ts_file) {
-      // Still open: an upload that never reached fs_end. Its partial file
-      // must not stay behind looking like a tile (the Wi-Fi fetch only
-      // fills tiles that are missing).
-      char stale[TILE_PATH_MAX];
-      strncpy(stale, s_ts_file.path(), sizeof(stale) - 1);
-      stale[sizeof(stale) - 1] = 0;
-      s_ts_file.close();
-      LittleFS.remove(stale);
-    }
     uint32_t size = 0;
     ts_field_u32(line, "size", &size);
     uint64_t needed = tile_bytes_needed(size, LittleFS.totalBytes(), tile_file_max(path));
@@ -309,18 +324,24 @@ static inline bool tile_store_host_line(const char* cmd, char* line, uint32_t no
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"bad size\"}\n");
       return true;
     }
-    if (!ts_evict(needed)) {
+    ts_discard_upload();   // replace any unfinished upload from this transport
+    if (!ts_evict(needed, path)) {
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"full\"}\n");
       return true;
     }
     ts_mkdirs(path);
-    s_ts_file = LittleFS.open(path, "w");
-    s_ts_crc = 0;
-    s_ts_left = size;
+    s_ts_file = LittleFS.open(TILE_UPLOAD_TMP, "w");
     if (!s_ts_file) {
+      ts_discard_upload();
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"open failed\"}\n");
       return true;
     }
+    strcpy(s_ts_path, path);
+    s_ts_owner = src;
+    s_ts_crc = 0;
+    s_ts_size = size;
+    s_ts_left = size;
+    s_ts_upload_ms = now;
     host_print_to(src, "{\"type\":\"ack\",\"q\":0}\n");
   } else if (!strcmp(cmd, "fs_data")) {
     uint32_t seq = 0;
@@ -334,48 +355,56 @@ static inline bool tile_store_host_line(const char* cmd, char* line, uint32_t no
     const char* e = strchr(p, '"');
     if (!e) return true;
     static uint8_t* raw = (uint8_t*)ext_calloc(1024);
+    if (!raw) {
+      ts_discard_upload();
+      host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"memory\"}\n");
+      return true;
+    }
     size_t rawlen = 0;
     if (mbedtls_base64_decode(raw, 1024, &rawlen, (const uint8_t*)p, e - p) != 0) {
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"b64\"}\n");
       return true;
     }
     if (rawlen > s_ts_left) {   // more than fs_begin declared (and made room for)
-      char bad[TILE_PATH_MAX];
-      strncpy(bad, s_ts_file.path(), sizeof(bad) - 1);
-      bad[sizeof(bad) - 1] = 0;
-      s_ts_file.close();
-      LittleFS.remove(bad);
+      ts_discard_upload();
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"too long\"}\n");
       return true;
     }
-    s_ts_left -= rawlen;
     if (s_ts_file.write(raw, rawlen) != rawlen) {
-      // Short write (the filesystem ran out after all): a truncated tile
-      // must not stay behind with a CRC that only covers what arrived.
-      char bad[TILE_PATH_MAX];
-      strncpy(bad, s_ts_file.path(), sizeof(bad) - 1);
-      bad[sizeof(bad) - 1] = 0;
-      s_ts_file.close();
-      LittleFS.remove(bad);
+      ts_discard_upload();
       host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"write\"}\n");
       return true;
     }
+    s_ts_left -= rawlen;
     s_ts_crc = esp_rom_crc32_le(s_ts_crc, raw, rawlen);
+    s_ts_upload_ms = now;
     host_printf_to(src, "{\"type\":\"ack\",\"q\":%u}\n", (unsigned)seq);
   } else if (!strcmp(cmd, "fs_end")) {
+    if (!s_ts_file) {
+      host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"no file\"}\n");
+      return true;
+    }
     uint32_t want = 0;
-    ts_field_u32(line, "crc", &want);
-    if (!s_ts_file) return true;
-    char path[TILE_PATH_MAX];
-    strncpy(path, s_ts_file.path(), sizeof(path) - 1);
-    path[sizeof(path) - 1] = 0;
+    const bool crc_ok = ts_field_u32(line, "crc", &want) && want == s_ts_crc;
     s_ts_file.close();
-    if (want == s_ts_crc) {
-      s_ts_files_done++;
-      host_printf_to(src, "{\"type\":\"fs_ok\",\"p\":\"%s\"}\n", path);
+    const char* error = nullptr;
+    if (s_ts_left != 0) error = "incomplete";
+    else if (!crc_ok) error = "crc";
+    else {
+      // File.close() does not report flush errors. Check the stored length
+      // before replacing the readable tile in one LittleFS rename.
+      File staged = LittleFS.open(TILE_UPLOAD_TMP, "r");
+      const bool complete = staged && staged.size() == s_ts_size;
+      staged.close();
+      if (!complete) error = "write";
+      else if (!LittleFS.rename(TILE_UPLOAD_TMP, s_ts_path)) error = "rename";
+    }
+    if (error) {
+      ts_discard_upload();
+      host_printf_to(src, "{\"type\":\"fs_err\",\"msg\":\"%s\",\"p\":\"%s\"}\n", error, s_ts_path);
     } else {
-      LittleFS.remove(path);
-      host_printf_to(src, "{\"type\":\"fs_err\",\"msg\":\"crc\",\"p\":\"%s\"}\n", path);
+      s_ts_files_done++;
+      host_printf_to(src, "{\"type\":\"fs_ok\",\"p\":\"%s\"}\n", s_ts_path);
     }
   } else if (!strcmp(cmd, "fs_stat")) {
     uint64_t tb = 0;
@@ -401,6 +430,10 @@ static inline bool tile_store_host_line(const char* cmd, char* line, uint32_t no
   } else if (!strcmp(cmd, "fs_rm")) {
     char path[TILE_PATH_MAX];
     if (ts_field_str(line, "p", path, sizeof(path)) && tile_rm_path_ok(path)) {
+      if (s_ts_file && !strcmp(path, s_ts_path)) {
+        host_print_to(src, "{\"type\":\"fs_err\",\"msg\":\"busy\"}\n");
+        return true;
+      }
       LittleFS.remove(path);
       host_printf_to(src, "{\"type\":\"fs_ok\",\"p\":\"%s\"}\n", path);
     } else {

@@ -133,9 +133,13 @@ struct TrafficMenu: View {
 struct SettingsView: View {
     @AppStorage(AdsbArea.radiusKey) private var adsbKm = AdsbArea.defaultKm
     @AppStorage(TileSync.radiusKey) private var tileKm = 3.0
+    @State private var showLocalStatus = false
 
     var body: some View {
         Form {
+            Section {
+                Button("Local Status…") { showLocalStatus = true }
+            }
             Section("ADS-B conflict watch") {
                 Stepper(value: $adsbKm, in: AdsbArea.minKm...AdsbArea.maxKm, step: 1) {
                     Text("Look for aircraft within \(Int(adsbKm)) km of this Mac")
@@ -158,5 +162,6 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 480)
         .padding(.vertical, 8)
+        .sheet(isPresented: $showLocalStatus) { LocalStatusView() }
     }
 }
