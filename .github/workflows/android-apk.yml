@@ -1,0 +1,164 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag, for example v0.7.1
+        required: true
+        type: string
+      publish:
+        description: Sign with the configured Android release key and attach to the release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Resolve the published release
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.revision.outputs.commit }}
+      version: ${{ steps.revision.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag and source
+        id: revision
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo 'Use a release tag such as v0.7.1.' >&2
+            exit 1
+          fi
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+          commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" HEAD
+          version="${TAG#v}"
+          printf 'commit=%s\nversion=%s\n' "$commit" "${version%%-*}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Android from the tagged source
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      PUB_CACHE: ${{ github.workspace }}/.pub-cache
+      APK_VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.release.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.0'
+          cache: true
+      - name: Build and verify the unsigned APK
+        run: |
+          flutter config --jdk-dir "$env:JAVA_HOME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build apk --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $apk = 'build/app/outputs/flutter-apk/app-release.apk'
+          $aapt = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/aapt2.exe'
+          $badging = & $aapt dump badging $apk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = [regex]::Escape($env:APK_VERSION)
+          if (-not ($badging -match "^package: name='dev\.bentley\.orecchino\.mobile' versionCode='[0-9]+' versionName='$version'")) {
+            throw 'The Android application ID or version does not match the release.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-android-apk-${{ inputs.tag }}
+          path: mobile/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Sign and publish the Android APK
+    if: inputs.publish
+    needs: [release, build]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      REVISION: ${{ needs.release.outputs.revision }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: unsigned-android-apk-${{ inputs.tag }}
+          path: unsigned
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Sign and check the existing signing identity
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          $required = 'ANDROID_KEYSTORE_BASE64', 'ANDROID_KEY_ALIAS', 'ANDROID_STORE_PASSWORD', 'ANDROID_KEY_PASSWORD', 'ANDROID_SIGNING_CERT_SHA256'
+          foreach ($setting in $required) {
+            if (-not [Environment]::GetEnvironmentVariable($setting)) { throw "Configure $setting before publishing the APK." }
+          }
+          $expected = $env:ANDROID_SIGNING_CERT_SHA256 -replace '[:\s]', ''
+          if ($expected -notmatch '^[a-f0-9]{64}$') { throw 'Set the expected SHA-256 signing certificate fingerprint.' }
+          $tools = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0'
+          $keystore = Join-Path $env:RUNNER_TEMP 'android-release.jks'
+          $aligned = Join-Path $env:RUNNER_TEMP 'aligned.apk'
+          $signed = "Orecchino-$env:TAG-Android.apk"
+          try {
+            [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+            & (Join-Path $tools 'zipalign.exe') -P 16 -f 4 unsigned/app-release.apk $aligned
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signer = Join-Path $tools 'apksigner.bat'
+            & $signer sign --ks $keystore --ks-key-alias $env:ANDROID_KEY_ALIAS --ks-pass env:ANDROID_STORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --v4-signing-enabled false --out $signed $aligned
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $certs = & $signer verify --verbose --print-certs $signed
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $digests = @($certs | Select-String '^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})$')
+            if ($digests.Count -ne 1 -or $digests[0].Matches[0].Groups[1].Value -ne $expected) {
+              throw 'The APK signing certificate does not match the configured certificate fingerprint.'
+            }
+          }
+          finally {
+            if (Test-Path -LiteralPath $keystore) { Remove-Item -LiteralPath $keystore -Force }
+          }
+          $checksum = (Get-FileHash -LiteralPath $signed -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  $signed" | Set-Content -Encoding ascii SHA256SUMS-Android.txt
+      - name: Attach the APK and checksum to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ref = "refs/tags/$env:TAG"
+          $remote = git ls-remote --exit-code "https://github.com/$env:GITHUB_REPOSITORY.git" $ref "$ref^{}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = $remote | Select-Object -Last 1
+          if (($target -split "`t")[0] -ne $env:REVISION) { throw 'The tag changed after the APK was built.' }
+          gh release upload $env:TAG "Orecchino-$env:TAG-Android.apk" SHA256SUMS-Android.txt --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

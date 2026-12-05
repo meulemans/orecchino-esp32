@@ -131,6 +131,33 @@ available as an artifact of that run.
   flash command. Choose the asset for your exact board.
 - Build the mobile apps with your own signing credentials. [Android and iOS build instructions](../mobile/README.md#building)
 
+### Android APK for a published release
+
+Run **Actions → Android APK → Run workflow** on `main` and select the
+published tag. The workflow builds the Android app from that exact tag.
+With **publish** off, the unsigned APK is available in the run's artifacts.
+
+To publish directly, set these repository secrets under **Settings →
+Secrets and variables → Actions** for the existing app-signing key.
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded keystore file |
+| `ANDROID_KEY_ALIAS` | Signing key alias |
+| `ANDROID_STORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+
+Set the repository variable `ANDROID_SIGNING_CERT_SHA256` to the SHA-256
+fingerprint of your existing signing certificate. You can read it with
+`keytool -list -v -keystore <keystore> -alias <alias>`. Enable **publish**
+when you run the workflow. It checks the signature and attaches the APK
+and `SHA256SUMS-Android.txt` to the selected release.
+
+You can also build a signed APK with [local signing](../mobile/README.md#signing-an-android-release)
+and upload the APK directly to the release. Android updates require the
+same signing identity as the installed app. Google Play may sign
+installations with its own app-signing key.
+
 ## Physical device checks before a release
 
 - SenseCAP: while a lab Remote ID test signal is present, open the spectrum
