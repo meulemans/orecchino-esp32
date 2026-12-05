@@ -31,7 +31,7 @@ require_file() {
 
 require_file "$windows"
 require_file "$mac"
-file "$windows" | grep 'PE32+ executable (GUI) x86-64'
+file -b "$windows" | grep -E '^PE32\+ executable.*\(GUI\).*x86-64'
 unzip -Z -1 "$mac" Orecchino.app/Contents/MacOS/Orecchino >/dev/null
 test "$(unzip -p "$mac" Orecchino.app/Contents/Resources/REVISION.txt)" = "$(printf 'Tag: %s\nCommit: %s' "$tag" "$revision")"
 for board in "${boards[@]}"; do

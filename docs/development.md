@@ -117,6 +117,9 @@ workflow builds the complete project ZIP, Windows x64 and macOS apps, and a
 firmware ZIP for each board. A version with a suffix such as `v0.7.1-rc.1`
 is published as a prerelease. Tagged downloads appear on
 [GitHub Releases](https://github.com/meulemans/orecchino-esp32/releases).
+To check the packages before tagging, run **Actions → Release → Run
+workflow** and enter the prospective version tag. The packages are
+available as an artifact of that run.
 
 - The complete ZIP includes the source tree and `app-windows/Orecchino.exe`.
 - `REVISION.txt` records the exact source commit. Verify downloads against

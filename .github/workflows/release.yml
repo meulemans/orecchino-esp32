@@ -116,6 +116,7 @@ jobs:
           version="${TAG#v}"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%-*}" "$app/Contents/Info.plist"
           printf 'Tag: %s\nCommit: %s\n' "$TAG" "$REVISION" > "$app/Contents/Resources/REVISION.txt"
+          cp ../LICENSE ../THIRD_PARTY.md "$app/Contents/Resources/"
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
           mkdir -p "$RUNNER_TEMP/release"
