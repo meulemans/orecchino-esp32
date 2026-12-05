@@ -39,16 +39,13 @@ func defaultDataRoot() (string, error) {
 	return os.UserConfigDir()
 }
 
-func showDesktop(ctx context.Context, address, dataDir string, receiver *Receiver, alerts func() []airAlert) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
+func openDesktopWindow(dataDir string) (webview.WebView, error) {
 	version, err := webviewloader.GetInstalledVersion()
 	if err != nil {
-		return fmt.Errorf("Microsoft Edge WebView2 controleren: %w", err)
+		return nil, fmt.Errorf("Microsoft Edge WebView2 controleren: %w", err)
 	}
 	if version == "" {
-		return errors.New("installeer Microsoft Edge WebView2 Evergreen Runtime via https://developer.microsoft.com/microsoft-edge/webview2/ en open Orecchino opnieuw")
+		return nil, errors.New("installeer Microsoft Edge WebView2 Evergreen Runtime via https://developer.microsoft.com/microsoft-edge/webview2/ en open Orecchino opnieuw")
 	}
 
 	window := webview.NewWithOptions(webview.WebViewOptions{
@@ -62,7 +59,18 @@ func showDesktop(ctx context.Context, address, dataDir string, receiver *Receive
 		},
 	})
 	if window == nil {
-		return errors.New("het Orecchino-venster kon niet worden geopend")
+		return nil, errors.New("het Orecchino-venster kon niet worden geopend")
+	}
+	return window, nil
+}
+
+func showDesktop(ctx context.Context, address, dataDir string, receiver *Receiver, alerts func() []airAlert) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	window, err := openDesktopWindow(dataDir)
+	if err != nil {
+		return err
 	}
 	defer window.Destroy()
 	handle := uintptr(window.Window())

@@ -164,64 +164,8 @@ jobs:
           }
       - name: Verify the native demo renders in WebView2
         env:
-          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
-        run: |
-          # Poll WebView2's local DevTools endpoint with the runner's Node.js.
-          # The banner becomes visible only after the UI reads the demo state.
-          $demoTest = @'
-          import { setTimeout as delay } from 'node:timers/promises';
-
-          function demoIsVisible(url) {
-            return new Promise(resolve => {
-              const socket = new WebSocket(url);
-              const finish = visible => {
-                clearTimeout(timer);
-                socket.close();
-                resolve(visible);
-              };
-              const timer = setTimeout(() => finish(false), 2000);
-              socket.onerror = () => finish(false);
-              socket.onopen = () => socket.send(JSON.stringify({
-                id: 1,
-                method: 'Runtime.evaluate',
-                params: { expression: "document.getElementById('simulation-banner')?.hidden === false" }
-              }));
-              socket.onmessage = event => {
-                const reply = JSON.parse(event.data);
-                if (reply.id === 1) finish(reply.result?.result?.value === true);
-              };
-            });
-          }
-
-          const deadline = Date.now() + 60000;
-          let ready = false;
-          while (!ready && Date.now() < deadline) {
-            const targets = await fetch('http://127.0.0.1:9222/json/list', { signal: AbortSignal.timeout(2000) })
-              .then(response => response.json()).catch(() => []);
-            const page = targets.find(target => target.type === 'page' && target.title === 'Orecchino'
-              && target.url.startsWith('http://127.0.0.1:') && target.webSocketDebuggerUrl);
-            ready = page && await demoIsVisible(page.webSocketDebuggerUrl);
-            if (!ready) await delay(500);
-          }
-          if (!ready) throw new Error('The WebView2 demo banner did not become visible.');
-          console.log('The Windows demo rendered in WebView2.');
-          '@
-
-          $dataDir = Join-Path $env:RUNNER_TEMP 'orecchino-smoke'
-          $app = Start-Process -FilePath '.\Orecchino.exe' -ArgumentList "-demo -data-dir `"$dataDir`"" -PassThru
-          try {
-            $demoTest | node --input-type=module -
-            if ($LASTEXITCODE -ne 0) {
-              if ($app.HasExited) { throw "Orecchino exited with code $($app.ExitCode)." }
-              throw 'The Windows demo smoke test failed.'
-            }
-          }
-          finally {
-            if (-not $app.HasExited) {
-              [void]$app.CloseMainWindow()
-              if (-not $app.WaitForExit(5000)) { $app.Kill($true) }
-            }
-          }
+          ORECCHINO_WEBVIEW2_SMOKE: '1'
+        run: go test -mod=vendor -count=1 -timeout 90s -run '^TestWebView2Demo$' -v .
 
   mobile:
     name: Phone app (flutter analyze + test)

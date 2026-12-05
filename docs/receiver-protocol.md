@@ -154,9 +154,10 @@ numbers, checked by `firmware/common/tile_path.h`), 64 KB at most for a
 `.jpg` (the boards cannot decode a bigger one; the T5's own fetch keeps the
 same cap), 256 KB for a `.png`, and never more than the filesystem can
 hold, and `fs_rm` removes only plain paths inside `/tiles` (never the
-basemap mark `/tiles/.src`); anything else is refused with `fs_err`. A
-short write (the filesystem full after all) answers `fs_err` `"write"` and
-removes the file. `{"cmd":"fs_stat"}`
+basemap mark `/tiles/.src`); anything else is refused with `fs_err`. The
+receiver stages a tile until `fs_end` verifies the declared byte count and
+CRC. A short write or interrupted transfer discards the staging file and
+preserves the installed tile. `{"cmd":"fs_stat"}`
 (optionally with `"lat"`, `"lon"`; else the board's position) answers
 `{"type":"fs_stat","total":…,"used":…,"free":…,"reserve":1048576,"tiles":…,"tile_bytes":…,"avg_tile":…,"capacity":…,"max_radius_km":…}`
 (bytes; `avg_tile` is used bytes per tile once 20 exist, else 12288;
